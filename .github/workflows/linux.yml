@@ -10,6 +10,16 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  # From release.yml, when a merged pull request makes a release: builds that
+  # version and attaches it to the release tagged `tag`.
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -35,6 +45,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Set the version
+        # Only for a release from release.yml: the build carries its version.
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh packaging/set-version.sh "$VERSION"
 
       - name: Build
         # The badge registry's address comes from a repository secret, like
@@ -71,7 +88,7 @@ jobs:
     needs: build
     # As before, the build is attached even when a later step of `build` (the
     # tests) failed. Without a build there is nothing to download, and this fails.
-    if: ${{ !cancelled() && github.event_name == 'release' }}
+    if: ${{ !cancelled() && (github.event_name == 'release' || inputs.tag != '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,5 +102,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber

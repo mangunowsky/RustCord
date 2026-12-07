@@ -1,0 +1,182 @@
+# Publishes a new RustCord release each time a pull request is merged into
+# main: the Windows installer and its .sha256 (what the auto-updater looks
+# for), then the Linux .tar.gz and macOS .dmg, each with its .sha256, attached
+# by linux.yml and macos.yml.
+#
+# The version is the workspace's (Cargo.toml) when that is newer than the last
+# release, otherwise the last release's with the patch number raised by one.
+# The build is stamped with it, so the installed app knows its own version and
+# the updater doesn't offer the same release again. Cargo.toml in the
+# repository is left as it is; the release's tag (v<version>) records it.
+#
+# "Run workflow" on the Actions tab makes a release from main by hand.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time, so two quick merges don't pick the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.pr.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Was a pull request merged?
+        # A push to main that isn't a merged pull request (a direct commit)
+        # makes no release.
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pr=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+          if [ -n "$pr" ]; then
+            echo "Pull request #$pr was merged"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Not a pull request merge: no release"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pick the version
+        id: version
+        if: steps.pr.outputs.release == 'true'
+        run: |
+          workspace=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          last=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -n 1)
+          if [ -z "$last" ] || [ "$(printf '%s\n%s\n' "$last" "$workspace" | sort -V | tail -n 1)" != "$last" ]; then
+            version=$workspace
+          else
+            version=$(echo "$last" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }')
+          fi
+          echo "Workspace $workspace, last release ${last:-none}: releasing $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set the version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: sh packaging/set-version.sh "$VERSION"
+
+      - name: Build the installer
+        # The same script as on a developer's PC: dist\RustCordSetup-<version>.exe
+        # and its .sha256. The badge registry's address comes from a
+        # repository secret, as in linux.yml and macos.yml.
+        shell: cmd
+        env:
+          RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
+        run: call build-installer.cmd
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustcord-windows-installer
+          path: |
+            dist/*.exe
+            dist/*.exe.sha256
+
+  release:
+    # The only job here that writes to the repository: it publishes what
+    # `windows` made, and runs nothing from the repository itself.
+    needs: [version, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustcord-windows-installer
+          path: dist
+
+      - name: Check the files
+        # Exactly what the updater asks for: RustCordSetup-<version>.exe and
+        # RustCordSetup-<version>.exe.sha256 holding its SHA-256.
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          exe="RustCordSetup-$VERSION.exe"
+          ls -l
+          test -f "$exe" && test -f "$exe.sha256"
+          sha256sum -c "$exe.sha256"
+
+      - name: Publish the release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          tag="v$VERSION"
+          gh release create "$tag" \
+            --target "$SHA" \
+            --title "RustCord $VERSION" \
+            --generate-notes \
+            --latest \
+            "dist/RustCordSetup-$VERSION.exe" \
+            "dist/RustCordSetup-$VERSION.exe.sha256"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # A release made with the workflow's own token doesn't start the "release
+  # published" runs of linux.yml and macos.yml, so they are run from here.
+  linux:
+    needs: [version, release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/linux.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      tag: ${{ needs.release.outputs.tag }}
+    secrets: inherit
+
+  macos:
+    needs: [version, release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/macos.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      tag: ${{ needs.release.outputs.tag }}
+    secrets: inherit
