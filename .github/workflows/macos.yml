@@ -84,6 +84,9 @@ jobs:
 
   test:
     # Next to the builds, on Apple Silicon: the Intel build is the same code.
+    # Not for a release from release.yml: the pull request's checks (ci.yml)
+    # already ran the tests.
+    if: inputs.version == ''
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
