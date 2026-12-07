@@ -9,12 +9,23 @@
 # the updater doesn't offer the same release again. Cargo.toml in the
 # repository is left as it is; the release's tag (v<version>) records it.
 #
-# "Run workflow" on the Actions tab makes a release from main by hand.
+# "Run workflow" on the Actions tab makes a release from main by hand, whatever
+# changed.
 name: Release
 
 on:
   push:
     branches: [main]
+    # Only a change to what goes into the app or its installer and packages
+    # makes a release; a merge that only touches .github, docs, server or the
+    # Markdown files doesn't.
+    paths:
+      - apps/**
+      - crates/**
+      - packaging/**
+      - Cargo.toml
+      - Cargo.lock
+      - build-installer.cmd
   workflow_dispatch:
 
 permissions:
