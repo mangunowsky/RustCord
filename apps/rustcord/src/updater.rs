@@ -18,11 +18,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The latest published (not draft, not pre-release) release.
-const LATEST: &str = "https://api.github.com/repos/VRonGitHub/RustCord/releases/latest";
+/// The latest published (not draft, not pre-release) release. This fork
+/// updates from its own releases only: an installed copy never replaces
+/// itself with another repository's build.
+const LATEST: &str = "https://api.github.com/repos/mangunowsky/RustCord/releases/latest";
 /// Where installers are downloaded from (nothing else is run).
-const DOWNLOADS: &str = "https://github.com/VRonGitHub/RustCord/releases/download/";
-pub const RELEASES_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases";
+const DOWNLOADS: &str = "https://github.com/mangunowsky/RustCord/releases/download/";
+pub const RELEASES_PAGE: &str = "https://github.com/mangunowsky/RustCord/releases";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const EXE: &str = "rustcord.exe";
@@ -178,12 +180,13 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
 /// when it was.
 async fn update(client: &reqwest::Client, dir: &Path, installed: &str, set: &impl Fn(Status)) -> Result<Option<String>, String> {
     let offline = |e: reqwest::Error| format!("Couldn't reach GitHub ({e})");
-    let release: serde_json::Value = client
-        .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
+    let response = client.get(LATEST).header("Accept", "application/vnd.github+json").send().await.map_err(offline)?;
+    // No published release yet: nothing to update to.
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let release: serde_json::Value = response
+        .error_for_status()
         .map_err(offline)?
         .json()
         .await
