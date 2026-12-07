@@ -1,14 +1,15 @@
 # Builds RustCord for macOS on GitHub's machines: an Apple Silicon and an Intel
 # build, joined into one RustCord.app in a .dmg. Every run starts the app on a
-# Mac and keeps screenshots of it; every push gets the .dmg under the run's
-# "Artifacts", and a published release also gets it attached next to the
-# Windows installer.
+# Mac and keeps screenshots of it; every push to the `macos` branch gets the
+# .dmg under the run's "Artifacts", and every release (see release.yml) also
+# gets it attached next to the Windows installer. It doesn't run on pull
+# requests: GitHub's Apple Silicon runners are often short, and ci.yml already
+# runs the unit tests on Linux and Windows.
 name: macOS build
 
 on:
   push:
-    branches: [main, macos]
-  pull_request:
+    branches: [macos]
   release:
     types: [published]
   workflow_dispatch:

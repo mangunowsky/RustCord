@@ -1,8 +1,8 @@
-# Checks every pull request (and every push to main) next to linux.yml and
-# macos.yml, which already build and run the unit tests on Linux and macOS:
-# here the unit tests run on Windows, RustCord's main platform, and Clippy
-# looks over the code. Clippy's warnings show on the pull request's "Files
-# changed" tab without failing the check; an error fails it.
+# Checks every pull request (and every push to main, which also fills the
+# build caches that pull requests start from): the unit tests on Windows and
+# Linux, and Clippy. Clippy's warnings show on the pull request's "Files
+# changed" tab without failing the check; an error fails it. The slower
+# release builds and packages (linux.yml, macos.yml) run for releases only.
 name: CI
 
 on:
@@ -35,8 +35,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build
-        run: cargo build --locked -p rustcord
+      - name: Test
+        run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+  linux:
+    name: Linux tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install the system libraries
+        # The same as linux.yml.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake nasm \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Test
         run: cargo test --locked -p discord -p rencord -p voice -p rustcord
