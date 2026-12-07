@@ -189,7 +189,16 @@ impl RustCord {
         self.voice.as_ref().is_some_and(|v| v.connected) && self.go_live.is_none()
     }
 
+    /// The Nitro tier Go Live's quality rules go by: the account's own, or full
+    /// Nitro while Rencord's FakeNitro has "Stream in Nitro quality" on.
     fn premium_type(&self) -> u8 {
+        let fake = self
+            .rencord
+            .enabled(rencord::plugins::fake_nitro::FAKE_NITRO_ID)
+            .is_some_and(|e| e.settings.bool("enableStreamQualityBypass"));
+        if fake {
+            return 2;
+        }
         self.store.me.as_ref().and_then(|u| u.premium_type).unwrap_or(0)
     }
 
