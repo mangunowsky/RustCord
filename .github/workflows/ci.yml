@@ -23,8 +23,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The checks run only for a change to the code or to CI itself: for one that
+  # touches only docs, server or the Markdown files they are skipped. That is
+  # decided here rather than with `paths:` on the trigger, because the checks
+  # are required on main: a skipped job counts as passed, a workflow that never
+  # started leaves the pull request waiting for its checks forever.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: What changed?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only "$BASE...$HEAD")
+          echo "$files"
+          if echo "$files" | grep -qE '^(apps/|crates/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No code or CI change: the checks are skipped"
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   windows:
     name: Windows tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -40,6 +77,8 @@ jobs:
 
   linux:
     name: Linux tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -64,6 +103,8 @@ jobs:
 
   clippy:
     name: Clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
