@@ -1,0 +1,89 @@
+# Checks every pull request (and every push to main, which also fills the
+# build caches that pull requests start from): the unit tests on Windows and
+# Linux, and Clippy. Clippy's warnings show on the pull request's "Files
+# changed" tab without failing the check; an error fails it. The slower
+# release builds and packages (linux.yml, macos.yml) run for releases only.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the checks still running on the old one.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+  linux:
+    name: Linux tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install the system libraries
+        # The same as linux.yml.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake nasm \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install the system libraries
+        # The same as linux.yml.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake nasm \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -p discord -p rencord -p voice -p rustcord
