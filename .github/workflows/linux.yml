@@ -81,6 +81,9 @@ jobs:
             dist/*.tar.gz.sha256
 
       - name: Test
+        # Not for a release from release.yml: the pull request's checks
+        # (ci.yml) already ran the tests.
+        if: inputs.version == ''
         run: cargo test --locked -p discord -p rencord -p voice -p rustcord
 
   release:
