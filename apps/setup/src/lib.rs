@@ -18,7 +18,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::RestartManager::{RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO};
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 use windows::Win32::UI::Controls::{
     TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TDE_CONTENT, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_SHOW_PROGRESS_BAR, TDF_USE_HICON_MAIN,
     TDF_VERIFICATION_FLAG_CHECKED, TDM_ENABLE_BUTTON, TDM_NAVIGATE_PAGE, TDM_SET_ELEMENT_TEXT, TDM_SET_PROGRESS_BAR_POS, TDM_SET_PROGRESS_BAR_RANGE, TDN_BUTTON_CLICKED, TDN_TIMER, TDN_VERIFICATION_CLICKED,
@@ -282,7 +282,8 @@ pub fn older(a: &str, b: &str) -> bool {
 pub fn running_from(dir: &Path) -> Vec<u32> {
     // (One that was open during a silent update runs from the file that was
     // moved aside for it.)
-    let files: Vec<HSTRING> = [dir.join(EXE), dir.join(EXE).with_extension("old")].iter().filter(|f| f.exists()).map(|f| HSTRING::from(f.as_os_str())).collect();
+    let paths: Vec<PathBuf> = [dir.join(EXE), dir.join(EXE).with_extension("old")].into_iter().filter(|f| f.exists()).collect();
+    let files: Vec<HSTRING> = paths.iter().map(|f| HSTRING::from(f.as_os_str())).collect();
     if files.is_empty() {
         return Vec::new();
     }
@@ -315,7 +316,24 @@ pub fn running_from(dir: &Path) -> Vec<u32> {
         }
         let _ = RmEndSession(session);
     }
+    // Restart Manager lists every program that has these files open, such as
+    // Explorer reading the icon or a virus scanner: only the ones running
+    // them are RustCord, and only those are closed (or, failing that, ended).
+    pids.retain(|&pid| image_of(pid).is_some_and(|image| paths.iter().any(|f| same_path(&image, f))));
     pids
+}
+
+/// The program file the process with this id runs, if it can be asked.
+fn image_of(pid: u32) -> Option<PathBuf> {
+    // SAFETY: the handle is closed after use; the buffer goes with its length.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let found = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size).is_ok();
+        let _ = CloseHandle(process);
+        found.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
+    }
 }
 
 /// Ask the RustCords with these process ids to quit as their tray menu's
