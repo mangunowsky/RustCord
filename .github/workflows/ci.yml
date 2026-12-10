@@ -73,7 +73,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+        # The installer (rustcord-setup) is Windows-only, so its tests run here.
+        run: cargo test --locked -p discord -p rencord -p voice -p rustcord -p rustcord-setup
 
   linux:
     name: Linux tests
