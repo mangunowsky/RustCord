@@ -68,6 +68,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install NASM
+        # BoringSSL (crates/discord's connection to Discord) builds its assembly
+        # with it. (LLVM, for its bindings, is already on GitHub's image.)
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -91,16 +98,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake nasm \
+            pkg-config cmake nasm clang libclang-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+            libasound2-dev libdbus-1-dev libxdo-dev \
+            libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libunwind-dev \
+            gstreamer1.0-plugins-base
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Video decoders for the tests
+        # As in linux.yml: the Linux video tests decode the fixtures instead of skipping.
+        run: sudo apt-get install -y --no-install-recommends gstreamer1.0-plugins-good gstreamer1.0-libav
+
       - name: Test
+        # A test that hangs fails the run instead of holding the runner for hours.
+        timeout-minutes: 30
         run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+      - name: Test the login page's script
+        run: node apps/rustcord/src/login-handoff.test.mjs
 
   clippy:
     name: Clippy
@@ -117,9 +135,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake nasm \
+            pkg-config cmake nasm clang libclang-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+            libasound2-dev libdbus-1-dev libxdo-dev \
+            libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libunwind-dev \
+            gstreamer1.0-plugins-base
 
       - uses: dtolnay/rust-toolchain@stable
         with:

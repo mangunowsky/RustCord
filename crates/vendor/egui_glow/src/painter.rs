@@ -32,6 +32,50 @@ pub static TEXT_LCD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// with it off.
 pub static TEXT_GRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// RustCord: while set when the painter is made, every shape's edges are built
+/// on the CPU, as egui does, instead of in the fragment shader (see
+/// `epaint::GpuShape`). For comparisons.
+pub static CPU_SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// RustCord: what has been painted since start, for the perf log.
+pub static PAINTED: PaintCounts = PaintCounts::new();
+
+/// RustCord: counts kept by [`Painter::paint_primitives`] (relaxed, approximate).
+pub struct PaintCounts {
+    /// Frames painted.
+    pub frames: std::sync::atomic::AtomicU64,
+    /// Draw calls made.
+    pub draws: std::sync::atomic::AtomicU64,
+    /// Vertices sent to the GPU.
+    pub vertices: std::sync::atomic::AtomicU64,
+    /// Microseconds the UI thread spent, by step: comparing a frame with the
+    /// one on screen, tessellating, painting (uploads + GL calls), presenting.
+    pub check_us: std::sync::atomic::AtomicU64,
+    pub tessellate_us: std::sync::atomic::AtomicU64,
+    pub paint_us: std::sync::atomic::AtomicU64,
+    pub swap_us: std::sync::atomic::AtomicU64,
+}
+
+impl PaintCounts {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            frames: AtomicU64::new(0),
+            draws: AtomicU64::new(0),
+            vertices: AtomicU64::new(0),
+            check_us: AtomicU64::new(0),
+            tessellate_us: AtomicU64::new(0),
+            paint_us: AtomicU64::new(0),
+            swap_us: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds the time since `start` to one of the step counters.
+    pub fn add_time(counter: &std::sync::atomic::AtomicU64, start: std::time::Instant) {
+        counter.fetch_add(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 trait TextureFilterExt {
     fn glow_code(&self, mipmap: Option<egui::TextureFilter>) -> u32;
 }
@@ -101,6 +145,8 @@ pub struct Painter {
     /// RustCord: see the fragment shader.
     u_font: Option<glow::UniformLocation>,
     u_font_texel: Option<glow::UniformLocation>,
+    /// RustCord: physical pixels per point, for [`egui::epaint::GpuShape`] edges.
+    u_pixels_per_point: Option<glow::UniformLocation>,
     /// RustCord: OpenGL 3.3's dual-source blending, for LCD text.
     dual_source: bool,
     /// RustCord: the font texture's size in texels.
@@ -111,6 +157,9 @@ pub struct Painter {
     supports_srgb_framebuffer: bool,
     vbo: glow::Buffer,
     element_array_buffer: glow::Buffer,
+    /// RustCord: every mesh of a frame, gathered for one upload (see `upload_meshes`).
+    staged_vertices: Vec<Vertex>,
+    staged_indices: Vec<u32>,
 
     textures: HashMap<egui::TextureId, glow::Texture>,
 
@@ -250,15 +299,19 @@ impl Painter {
             let u_sampler = gl.get_uniform_location(program, "u_sampler").unwrap();
             let u_font = gl.get_uniform_location(program, "u_font");
             let u_font_texel = gl.get_uniform_location(program, "u_font_texel");
+            let u_pixels_per_point = gl.get_uniform_location(program, "u_pixels_per_point");
 
             let vbo = gl.create_buffer()?;
 
             let a_pos_loc = gl.get_attrib_location(program, "a_pos").unwrap();
             let a_tc_loc = gl.get_attrib_location(program, "a_tc").unwrap();
             let a_srgba_loc = gl.get_attrib_location(program, "a_srgba").unwrap();
+            // RustCord: the GpuShape attributes.
+            let a_extent_loc = gl.get_attrib_location(program, "a_extent");
+            let a_shape_loc = gl.get_attrib_location(program, "a_shape");
 
             let stride = std::mem::size_of::<Vertex>() as i32;
-            let buffer_infos = vec![
+            let mut buffer_infos = vec![
                 vao::BufferInfo {
                     location: a_pos_loc,
                     vector_size: 2,
@@ -284,6 +337,29 @@ impl Painter {
                     offset: offset_of!(Vertex, color) as i32,
                 },
             ];
+            // RustCord: with both attributes and the uniform there, the
+            // tessellator hands rounded rectangles and shadows to the shader.
+            if let (Some(a_extent_loc), Some(a_shape_loc), Some(_)) = (a_extent_loc, a_shape_loc, &u_pixels_per_point) {
+                use egui::epaint::GpuShape;
+                let shape = offset_of!(Vertex, shape);
+                buffer_infos.push(vao::BufferInfo {
+                    location: a_extent_loc,
+                    vector_size: 2,
+                    data_type: glow::FLOAT,
+                    normalized: false,
+                    stride,
+                    offset: (shape + offset_of!(GpuShape, extent)) as i32,
+                });
+                buffer_infos.push(vao::BufferInfo {
+                    location: a_shape_loc,
+                    vector_size: 2,
+                    data_type: glow::UNSIGNED_SHORT,
+                    normalized: false,
+                    stride,
+                    offset: (shape + offset_of!(GpuShape, radius)) as i32,
+                });
+                egui::epaint::tessellator::GPU_SHAPES.store(!CPU_SHAPES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            }
             let vao = crate::vao::VertexArrayObject::new(&gl, vbo, buffer_infos);
 
             let element_array_buffer = gl.create_buffer()?;
@@ -298,6 +374,7 @@ impl Painter {
                 u_sampler,
                 u_font,
                 u_font_texel,
+                u_pixels_per_point,
                 dual_source,
                 font_tex_size: [1, 1],
                 is_webgl_1,
@@ -306,6 +383,8 @@ impl Painter {
                 supports_srgb_framebuffer,
                 vbo,
                 element_array_buffer,
+                staged_vertices: Vec::new(),
+                staged_indices: Vec::new(),
                 textures: Default::default(),
                 next_native_tex_id: 1 << 32,
                 textures_to_destroy: Vec::new(),
@@ -386,6 +465,7 @@ impl Painter {
             self.gl
                 .uniform_2_f32(Some(&self.u_screen_size), width_in_points, height_in_points);
             self.gl.uniform_1_i32(Some(&self.u_sampler), 0);
+            self.gl.uniform_1_f32(self.u_pixels_per_point.as_ref(), pixels_per_point);
             self.gl.active_texture(glow::TEXTURE0);
 
             self.vao.bind(&self.gl);
@@ -452,19 +532,36 @@ impl Painter {
 
         unsafe { self.prepare_painting(screen_size_px, pixels_per_point) };
         TEXT_GRAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            PAINTED.frames.fetch_add(1, Relaxed);
+            PAINTED.draws.fetch_add(clipped_primitives.len() as u64, Relaxed);
+            let vertices: usize = clipped_primitives.iter().map(|p| match &p.primitive { Primitive::Mesh(m) => m.vertices.len(), Primitive::Callback(_) => 0 }).sum();
+            PAINTED.vertices.fetch_add(vertices as u64, Relaxed);
+        }
+
+        self.upload_meshes(clipped_primitives);
+        // RustCord: what the last draw left set, so unchanged state isn't set again.
+        let mut state = DrawState::default();
+        let mut first_index = 0;
 
         for egui::ClippedPrimitive {
             clip_rect,
             primitive,
         } in clipped_primitives
         {
-            set_clip_rect(&self.gl, screen_size_px, pixels_per_point, *clip_rect);
-
             match primitive {
                 Primitive::Mesh(mesh) => {
-                    self.paint_mesh(mesh);
+                    if state.clip_rect != Some(*clip_rect) {
+                        set_clip_rect(&self.gl, screen_size_px, pixels_per_point, *clip_rect);
+                        state.clip_rect = Some(*clip_rect);
+                    }
+                    self.paint_mesh(mesh, first_index, &mut state);
+                    first_index += mesh.indices.len();
                 }
                 Primitive::Callback(callback) => {
+                    set_clip_rect(&self.gl, screen_size_px, pixels_per_point, *clip_rect);
+                    state = DrawState::default();
                     if callback.rect.is_positive() {
                         crate::profile_scope!("callback");
 
@@ -510,27 +607,55 @@ impl Painter {
         }
     }
 
+    /// RustCord: all the frame's vertices and indices go to the GPU in one
+    /// upload each, instead of two buffer re-allocations per mesh. Indices are
+    /// moved past the meshes before them, so each mesh is drawn as a range.
+    fn upload_meshes(&mut self, clipped_primitives: &[egui::ClippedPrimitive]) {
+        self.staged_vertices.clear();
+        self.staged_indices.clear();
+        for p in clipped_primitives {
+            if let Primitive::Mesh(mesh) = &p.primitive {
+                let base = self.staged_vertices.len() as u32;
+                self.staged_vertices.extend_from_slice(&mesh.vertices);
+                self.staged_indices
+                    .extend(mesh.indices.iter().map(|&i| base + i));
+            }
+        }
+        unsafe {
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            self.gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&self.staged_vertices),
+                glow::STREAM_DRAW,
+            );
+            // (The element buffer is the one `prepare_painting` bound.)
+            self.gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&self.staged_indices),
+                glow::STREAM_DRAW,
+            );
+        }
+        // A frame far bigger than the usual doesn't keep its memory.
+        if self.staged_vertices.capacity() > 4 * self.staged_vertices.len().max(4096) {
+            self.staged_vertices.shrink_to(2 * self.staged_vertices.len());
+        }
+        if self.staged_indices.capacity() > 4 * self.staged_indices.len().max(4096) {
+            self.staged_indices.shrink_to(2 * self.staged_indices.len());
+        }
+    }
+
     #[inline(never)] // Easier profiling
-    fn paint_mesh(&mut self, mesh: &Mesh) {
+    fn paint_mesh(&mut self, mesh: &Mesh, first_index: usize, state: &mut DrawState) {
         debug_assert!(mesh.is_valid());
+        if mesh.indices.is_empty() {
+            return;
+        }
         if let Some(texture) = self.texture(mesh.texture_id) {
             unsafe {
-                self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-                self.gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
-                    bytemuck::cast_slice(&mesh.vertices),
-                    glow::STREAM_DRAW,
-                );
-
-                self.gl
-                    .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.element_array_buffer));
-                self.gl.buffer_data_u8_slice(
-                    glow::ELEMENT_ARRAY_BUFFER,
-                    bytemuck::cast_slice(&mesh.indices),
-                    glow::STREAM_DRAW,
-                );
-
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                if state.texture != Some(texture) {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    state.texture = Some(texture);
+                }
 
                 // RustCord: glyphs are drawn from the font texture.
                 let font = if mesh.texture_id == egui::TextureId::default() {
@@ -540,20 +665,24 @@ impl Painter {
                 } else {
                     0.0
                 };
-                self.gl.uniform_1_f32(self.u_font.as_ref(), font);
-                self.gl.uniform_2_f32(
-                    self.u_font_texel.as_ref(),
-                    1.0 / self.font_tex_size[0] as f32,
-                    egui::epaint::TextureAtlas::GLYPH_START_Y as f32 / self.font_tex_size[1] as f32,
-                );
-            }
+                if state.font != Some(font) {
+                    self.gl.uniform_1_f32(self.u_font.as_ref(), font);
+                    state.font = Some(font);
+                }
+                if !state.font_texel {
+                    self.gl.uniform_2_f32(
+                        self.u_font_texel.as_ref(),
+                        1.0 / self.font_tex_size[0] as f32,
+                        egui::epaint::TextureAtlas::GLYPH_START_Y as f32 / self.font_tex_size[1] as f32,
+                    );
+                    state.font_texel = true;
+                }
 
-            unsafe {
                 self.gl.draw_elements(
                     glow::TRIANGLES,
                     mesh.indices.len() as i32,
                     glow::UNSIGNED_INT,
-                    0,
+                    (first_index * std::mem::size_of::<u32>()) as i32,
                 );
             }
 
@@ -844,6 +973,15 @@ impl Drop for Painter {
             );
         }
     }
+}
+
+/// RustCord: GL state the previous draw of a frame left set.
+#[derive(Default)]
+struct DrawState {
+    clip_rect: Option<Rect>,
+    texture: Option<glow::Texture>,
+    font: Option<f32>,
+    font_texel: bool,
 }
 
 fn set_clip_rect(
