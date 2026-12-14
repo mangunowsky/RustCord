@@ -28,6 +28,10 @@ pub enum Command {
     /// the token is worth nothing afterwards. `done` hears when Discord has
     /// answered (or couldn't be reached), for a caller about to close the app.
     Logout { done: Option<std::sync::mpsc::Sender<()>> },
+    /// Discord's gateway ended the login (4004): what ran for it stops
+    /// (presence, the registry's hellos) without a logout call, which would
+    /// only be refused.
+    SessionOver,
     /// End another saved account's session at Discord (it logged out from
     /// Manage Accounts while not the active one).
     EndSession { token: String, done: Option<std::sync::mpsc::Sender<()>> },
@@ -43,7 +47,12 @@ pub enum Command {
     /// Download a file (audio attachments).
     FetchBytes(String),
     /// Change status / custom status live (op 3) and save it to the account.
-    SetStatus { status: String, custom: Option<discord::settings_proto::CustomStatus> },
+    /// `emoji`: the custom status's emoji as presence carries it
+    /// (`presence::status_emoji`).
+    SetStatus { status: String, custom: Option<discord::settings_proto::CustomStatus>, emoji: serde_json::Value },
+    /// The account's status settings changed elsewhere (another device): your
+    /// presence follows, as Discord web's does.
+    PresenceSettings(crate::presence::Settings),
     /// Mark read up to `msg`.
     Ack { channel: Id, msg: Id },
     /// Mark unread from `msg`.
@@ -76,14 +85,20 @@ pub enum Command {
     /// "Add a Server": create one or join one by invite (with a solved
     /// captcha when Discord asked for one). Answered as `Event::AddServer`.
     AddServer { request: crate::features::AddServerRequest, captcha: Option<discord::model::CaptchaAnswer> },
+    /// Look up the invite under `key` (`invites::lookup_path`), once, for a
+    /// message's card (`card`: not sent while the route is held) or a
+    /// clicked link. Answered as `Event::InviteLookedUp`.
+    LookupInvite { key: String, path: String, card: bool },
     /// An invite to a channel: expiry in seconds (0 = never), uses (0 = no
     /// limit), and "Invite a Guest" (temporary membership).
     CreateInvite { channel: Id, max_age: u32, max_uses: u32, temporary: bool },
     /// The invite modal's per-friend "Invite": the link sent as a message to
     /// their DM (opened first when there isn't one yet), like Discord does.
     SendInvite { user: Id, dm: Option<Id>, content: String, nonce: String },
-    /// Changes to your own settings for servers: `{server id: change}`.
-    GuildSettings(serde_json::Value),
+    /// Changes to your own settings for servers: `{server id: change}`;
+    /// `notify`: the server whose notification change this carries (shown
+    /// already, so it hears back either way).
+    GuildSettings { guilds: serde_json::Value, notify: Option<Id> },
     LeaveGuild(Id),
     /// Leave a group DM (or close a DM); `silent` suppresses the system leave message.
     LeaveGroup { channel: Id, silent: bool },
@@ -112,11 +127,11 @@ pub enum Command {
     /// Accept a quest (with its sealed traffic metadata), then refresh.
     EnrollQuest { quest: Id, sealed: Option<String> },
     FetchShop,
-    /// Nitro subscriptions (for Nitro Home).
-    FetchNitro,
     /// Ask the gateway to put you in (or take you out of: `channel` None) a
     /// voice channel: op 4.
     VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool },
+    /// Somebody moved you to this voice channel: later voice state updates name it.
+    VoiceMoved(Id),
     /// Both halves of the voice credentials arrived: start the call.
     /// `gen` tags the call's events, so a replaced call's late events are ignored.
     VoiceConnect { gen: u64, user: Id, session_id: String, token: String, endpoint: String, server: Id, channel: Id },
@@ -136,6 +151,10 @@ pub enum Command {
     /// The games' Rich Presence activities now (application ID, RPC activity):
     /// resolved (name, images) and put in your presence. Empty clears them.
     RpcActivities(Vec<(String, serde_json::Value)>),
+    /// The game detected running (`crate::games`) as a presence activity; None clears it.
+    DetectedGame(Option<serde_json::Value>),
+    /// Download Discord's list of detectable games (sending the saved list's ETag) and save it.
+    FetchDetectables(Option<String>),
     /// How loud one person plays (0.0–2.0; 0 for a local mute). Kept for later calls too.
     VoiceUserVolume { user: Id, volume: f32 },
     /// The call's outgoing voice bitrate (bit/s), from its channel.
@@ -143,12 +162,24 @@ pub enum Command {
     /// Any REST call (settings screens use this): the answer comes back as
     /// `Event::Api` with the same `tag`.
     Api { tag: String, method: reqwest::Method, path: String, body: Option<serde_json::Value> },
+    /// "Mark as Read": Discord's bulk acks (each `read_states` list up to 100),
+    /// sent one after another so the rate limiter can pace them; answered as
+    /// `Api` with the tag "gm:ack".
+    AckBulk(Vec<serde_json::Value>),
+    /// GETs of (tag, path) one after another, 50–250 ms apart, as Discord web
+    /// asks for a server's event counts; each answer comes back as `Event::Api`.
+    ApiGetsPaced(Vec<(String, String)>),
     /// A REST call answered whatever its status, as `Ok({"status", "body"})`
     /// (pages that read fields of an error, like the domain proof).
     ApiRaw { tag: String, method: reqwest::Method, path: String, body: Option<serde_json::Value> },
     /// `Api` with an audit-log reason (`X-Audit-Log-Reason`, as Discord's
     /// client sends with kicks, bans and timeouts).
     ApiReason { tag: String, method: reqwest::Method, path: String, body: Option<serde_json::Value>, reason: String },
+    /// `Api` with Discord's `X-Context-Properties` (`context` as base64
+    /// JSON), as Discord's client sends with joining a server.
+    ApiContext { tag: String, method: reqwest::Method, path: String, body: Option<serde_json::Value>, context: serde_json::Value },
+    /// [`Command::Api`] again, with the captcha the person solved for it.
+    ApiSolved { tag: String, method: reqwest::Method, path: String, body: serde_json::Value, captcha: discord::model::CaptchaAnswer },
     /// A multipart POST (stickers, soundboard sounds): text fields plus one
     /// file (name, bytes, MIME type). Answered as `Event::Api`.
     ApiUpload { tag: String, path: String, fields: Vec<(String, String)>, file: (String, Vec<u8>, String) },
@@ -189,6 +220,25 @@ pub enum Command {
     GoLiveConnect { gen: u64, cfg: voice::StreamConfig, source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool },
     /// Open a watched stream's media connection.
     WatchConnect { gen: u64, cfg: voice::StreamConfig },
+    /// A request of the login page to Discord's API, made on RustCord's own
+    /// connection (see `discord::http::page_request`) unless `wanted` is
+    /// cleared first (the login is RustCord's, or the page is gone); `reply`
+    /// gets the answer.
+    PageRequest { request: discord::http::PageRequest, wanted: std::sync::Arc<std::sync::atomic::AtomicBool>, reply: PageReply },
+}
+
+/// Where a login page's answer goes (on the network thread).
+pub type PageReply = Box<dyn FnOnce(Result<discord::http::PageAnswer, String>) + Send>;
+
+/// Make a login page's request and hand its answer on (the same in the demo:
+/// the login page is Discord's real one).
+pub fn page_request(request: discord::http::PageRequest, wanted: std::sync::Arc<std::sync::atomic::AtomicBool>, reply: PageReply) {
+    tokio::spawn(async move {
+        if !wanted.load(std::sync::atomic::Ordering::Relaxed) {
+            return reply(Err("no longer wanted".into()));
+        }
+        reply(discord::http::page_request(&request).await.map_err(|e| e.to_string()))
+    });
 }
 
 pub enum Event {
@@ -205,13 +255,21 @@ pub enum Event {
     /// Accepting this person's friend request needs confirming: you share
     /// no friends or small servers with them.
     FriendStranger { user: Id },
-    /// A queued friend-list change for this person has been sent (or dropped).
-    RelationshipDone { user: Id },
+    /// A queued friend-list change for this person has been sent (`ok`:
+    /// Discord made it) or dropped.
+    RelationshipDone { user: Id, ok: bool },
+    /// Your status change was saved on Discord, or why not.
+    StatusSaved { error: Option<String> },
+    /// A server's notification change was saved on Discord, or why not.
+    GuildSettingsSaved { guild: Id, error: Option<String> },
     /// Discord wants a captcha solved before it takes this message.
     SendCaptcha { msg: Box<discord::model::OutgoingMessage>, challenge: crate::captcha_view::Challenge },
     /// "Add a Server" answered: the server's ID, or why not (with the
     /// captcha Discord wants solved first, if that's why).
-    AddServer { request: crate::features::AddServerRequest, result: Result<Id, String>, captcha: Option<crate::captcha_view::Challenge> },
+    /// `code`: Discord's error code, when it refused.
+    AddServer { request: crate::features::AddServerRequest, result: Result<Id, String>, captcha: Option<crate::captcha_view::Challenge>, code: Option<u64> },
+    /// What looking up an invite came to.
+    InviteLookedUp { key: String, answer: crate::invites::Answer },
     /// The Spotify controller: what your Spotify is doing (and your devices
     /// when nothing is playing).
     SpotifyPlayer(Result<(Option<discord::spotify::Player>, Vec<discord::spotify::Device>), String>),
@@ -224,12 +282,20 @@ pub enum Event {
     /// A DM channel object to switch to.
     DmOpened(serde_json::Value),
     Bytes { url: String, result: Result<std::sync::Arc<[u8]>, String> },
+    /// Discord's list of detectable games was saved (how many games it has here).
+    DetectablesSaved(Result<usize, String>),
     /// Account settings (folders, status, custom status) from settings-proto.
     Settings(discord::settings_proto::UserSettings),
     Pins { channel: Id, result: Result<Vec<Message>, String> },
     /// Discord refused a pin / unpin (`pinned` is what was asked for): the
     /// message goes back to what it was.
     PinFailed { channel: Id, msg: Id, pinned: bool, error: String },
+    /// Discord refused a reaction RustCord already shows (`add`: what was
+    /// asked for): it goes back to what it was.
+    ReactFailed { channel: Id, msg: Id, emoji: ReactionEmoji, add: bool, error: String },
+    /// Discord's answer to an edit or delete RustCord already shows: on an
+    /// error the message goes back to what it was.
+    MessageChanged { channel: Id, msg: Id, deleted: bool, error: Option<String> },
     Search { query: String, result: Result<(u64, Vec<Message>), String> },
     Mentions(Result<Vec<Message>, String>),
     GuildProfile { guild: Id, result: Result<discord::model::GuildProfile, String> },
@@ -252,7 +318,6 @@ pub enum Event {
     /// Quests and the Orbs balance (None if that call failed).
     Quests(Result<(discord::commerce::QuestList, Option<u64>), String>),
     Shop(Result<discord::commerce::Shop, String>),
-    Nitro(Result<Vec<discord::commerce::Subscription>, String>),
     /// Answer to `Command::Api`.
     Api { tag: String, result: Result<serde_json::Value, String> },
     /// Something happened in the voice call (with its `VoiceConnect` generation).
@@ -272,39 +337,9 @@ pub enum Event {
     Rpc(crate::rpc::RpcEvent),
     /// Whether some users are on RustCord, as of now (the RustCord badge).
     Registry(crate::registry::Answer),
-}
-
-/// Your last presence (status + custom status) on disk, so the next launch
-/// can connect without waiting for the account settings.
-mod presence_cache {
-    use discord::model::Id;
-    use std::sync::Mutex;
-
-    /// The account whose status is kept (the one logged in; one at a time).
-    static ACCOUNT: Mutex<Option<Id>> = Mutex::new(None);
-
-    pub fn set_account(account: Option<Id>) {
-        if let Ok(mut a) = ACCOUNT.lock() {
-            *a = account;
-        }
-    }
-
-    fn path() -> Option<std::path::PathBuf> {
-        let account = (*ACCOUNT.lock().ok()?)?;
-        crate::accounts::config_folder(account).map(|d| d.join("presence.json"))
-    }
-
-    pub fn load() -> Option<serde_json::Value> {
-        let text = std::fs::read_to_string(path()?).ok()?;
-        serde_json::from_str(&text).ok().filter(|v: &serde_json::Value| v["status"].is_string())
-    }
-
-    pub fn save(presence: &serde_json::Value) {
-        if let Some(p) = path() {
-            let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
-            let _ = std::fs::write(p, presence.to_string());
-        }
-    }
+    /// Your custom status ran out: it's to be cleared from the account's
+    /// settings, as Discord web does then.
+    CustomStatusExpired,
 }
 
 /// Most 100-member windows a member list grows to. Discord's own client
@@ -336,7 +371,7 @@ pub fn guild_subscription(guild: Id) -> serde_json::Value {
 }
 
 /// Sends events to the app. Events of a session carry its number
-/// (see `Command::Login`); the rest (Rich Presence, the friend queue) none.
+/// (see `Command::Login`); the rest (Rich Presence) none.
 #[derive(Clone)]
 pub struct Emitter {
     tx: std::sync::mpsc::Sender<(Option<u64>, Event)>,
@@ -445,11 +480,20 @@ impl Backend {
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
     }
+
+    /// A sender of commands for another part of the app (the login page).
+    pub fn commands(&self) -> UnboundedSender<Command> {
+        self.tx.clone()
+    }
 }
 
 /// One friend-list change waiting its turn in [`relationship_queue`].
 struct RelJob {
     http: Http,
+    /// The emitter of the session that asked: what Discord answers (a
+    /// stranger's request to confirm, a captcha) is that account's, and the
+    /// app drops it once another account has taken over.
+    em: Emitter,
     user: Id,
     op: RelOp,
     /// Where it was clicked (None: a follow-up of an earlier change for the
@@ -480,7 +524,7 @@ const REL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 /// in a burst (each its own parallel request, none saying where it was
 /// clicked) got an account locked by Discord until its password was reset.
 /// A captcha or an account error drops the rest of the queue.
-async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>, em: Emitter) {
+async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>) {
     use std::time::Instant;
     let mut recent: VecDeque<Instant> = VecDeque::new();
     let mut last: Option<Instant> = None;
@@ -504,7 +548,7 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>, em: Emitter) {
             tokio::time::sleep_until(tokio::time::Instant::from_std(ready)).await;
         }
 
-        let RelJob { http, user, op, location } = job;
+        let RelJob { http, em, user, op, location } = job;
         let location = match location {
             Some(l) => {
                 locations.insert(user, l);
@@ -528,6 +572,7 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>, em: Emitter) {
         }
 
         let mut stop = None;
+        let ok = result.is_ok();
         if let Err(e) = result {
             let error = format!("{e:#}");
             let code = discord::http::ApiError::code_of(&e);
@@ -541,8 +586,8 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>, em: Emitter) {
                     em.emit(Event::FriendStranger { user });
                 }
                 RelOp::Solved { .. } => {
-                    let error = if captcha.is_some() { "Discord didn't accept the captcha. Try again.".to_string() } else { error };
-                    em.emit(Event::Error(format!("Couldn't add friend: {error}")));
+                    let error = if captcha.is_some() { crate::i18n::tr("Discord didn't accept the captcha. Try again.").to_string() } else { error };
+                    em.emit(Event::Error(crate::i18n::trf("Couldn't add friend: {error}", &[("error", &error)])));
                     stop = Some("Discord wanted a captcha");
                 }
                 _ => match captcha.filter(|_| add) {
@@ -551,8 +596,8 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>, em: Emitter) {
                         stop = Some("Discord wanted a captcha");
                     }
                     None => {
-                        let what = if matches!(op, RelOp::AcceptStranger) { "Couldn't accept the friend request" } else { "Couldn't update friend" };
-                        em.emit(Event::Error(format!("{what}: {error}")));
+                        let what = if matches!(op, RelOp::AcceptStranger) { "Couldn't accept the friend request: {error}" } else { "Couldn't update friend: {error}" };
+                        em.emit(Event::Error(crate::i18n::trf(what, &[("error", &error)])));
                         // Signed out, locked or asked to verify: don't keep going.
                         if matches!(status, Some(401 | 403)) || code == Some(40002) {
                             stop = Some("Discord refused the change");
@@ -561,17 +606,17 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>, em: Emitter) {
                 },
             }
         }
-        em.emit(Event::RelationshipDone { user });
+        em.emit(Event::RelationshipDone { user, ok });
         if let Some(why) = stop {
             let mut dropped = 0;
             while let Ok(j) = rx.try_recv() {
                 dropped += 1;
-                em.emit(Event::RelationshipDone { user: j.user });
+                j.em.emit(Event::RelationshipDone { user: j.user, ok: false });
             }
             if dropped > 0 {
                 log::warn!("friends: {why}; dropped {dropped} queued friend-list changes");
-                let s = if dropped == 1 { "" } else { "s" };
-                em.emit(Event::Error(format!("{why}, so the other {dropped} friend request change{s} weren't sent. Try them again later.")));
+                let template = if dropped == 1 { "{why}, so the other 1 friend request change weren't sent. Try them again later." } else { "{why}, so the other {dropped} friend request changes weren't sent. Try them again later." };
+                em.emit(Event::Error(crate::i18n::trf(template, &[("why", &crate::i18n::tr(why)), ("dropped", &dropped)])));
             }
         }
     }
@@ -638,32 +683,47 @@ async fn send_message(http: &Http, msg: OutgoingMessage, em: &Emitter) {
     // Once per message, and not for uploads, whose files would have to be sent again.
     match crate::captcha_view::Challenge::from_error(&error) {
         Some(challenge) if msg.captcha.is_none() && msg.uploads.is_empty() => em.emit(Event::SendCaptcha { msg: Box::new(msg), challenge }),
-        Some(_) => em.emit(Event::SendFailed { channel: msg.channel_id, nonce: msg.nonce, error: "Discord wants a captcha for this message, and RustCord couldn't complete it. Try again, or send it once from Discord itself.".into() }),
+        Some(_) => em.emit(Event::SendFailed { channel: msg.channel_id, nonce: msg.nonce, error: crate::i18n::tr("Discord wants a captcha for this message, and RustCord couldn't complete it. Try again, or send it once from Discord itself.").into() }),
         None => em.emit(Event::SendFailed { channel: msg.channel_id, nonce: msg.nonce, error }),
     }
 }
 
 /// READY carries the account settings (your folders and theme, and the status
-/// you have now, which another device may have changed since last time): hand
-/// them to the app, and correct the presence the session was started with.
-/// Should a READY come without them, they are read from the API instead.
-fn settings_from_ready(ready: &serde_json::Value, sent: &serde_json::Value, gateway: &UnboundedSender<GatewayCommand>, http: &Http, em: &Emitter) {
-    let (sent, gateway, em) = (sent.clone(), gateway.clone(), em.clone());
-    let apply = move |s: discord::settings_proto::UserSettings| {
-        let fresh = gateway::presence_payload(&s.status, s.custom_status.as_ref());
-        if fresh != sent {
-            let _ = gateway.send(gateway::presence_update(fresh.clone()));
-        }
-        presence_cache::save(&fresh);
-        em.emit(Event::Settings(s));
+/// you have now, which another device may have changed since last time): the
+/// session's presence opens with them, and the app gets them. Should a READY
+/// come without them, they are read from the API instead.
+fn settings_from_ready(ready: &serde_json::Value, presence: &crate::presence::Shared, http: &Http, em: &Emitter) {
+    use discord::settings_proto::UserSettings;
+    // (The custom status's emoji, looked up in your servers as READY lists them.)
+    let settings = |s: &UserSettings, emojis: &[discord::model::GuildEmoji]| crate::presence::Settings {
+        status: s.status.clone(),
+        custom: s.custom_status.clone(),
+        emoji: s.custom_status.as_ref().map_or(serde_json::Value::Null, |cs| crate::presence::status_emoji(cs, |id| emojis.iter().find(|e| e.id == Some(id)).cloned())),
+        afk_timeout: Some(s.afk_timeout()),
     };
     match ready["user_settings_proto"].as_str().and_then(|b| discord::settings_proto::decode(b).ok()) {
-        Some(s) => apply(s),
+        Some(s) => {
+            let mine = s.custom_status.as_ref().and_then(|c| c.emoji_id).map_or_else(Vec::new, |id| ready_emojis(ready, Some(id)));
+            if let Ok(mut p) = presence.lock() {
+                p.opened(Some(settings(&s, &mine)));
+            }
+            em.emit(Event::Settings(s));
+        }
         None => {
-            let http = http.clone();
+            if let Ok(mut p) = presence.lock() {
+                p.opened(None);
+            }
+            // (Every custom emoji READY has, for whichever the settings name.)
+            let all = ready_emojis(ready, None);
+            let (http, presence, em) = (http.clone(), presence.clone(), em.clone());
             tokio::spawn(async move {
                 match http.settings_proto().await {
-                    Ok(s) => apply(s),
+                    Ok(s) => {
+                        if let Ok(mut p) = presence.lock() {
+                            p.set_settings(settings(&s, &all));
+                        }
+                        em.emit(Event::Settings(s));
+                    }
                     Err(e) => log::warn!("settings: couldn't read account settings: {e}"),
                 }
             });
@@ -671,9 +731,16 @@ fn settings_from_ready(ready: &serde_json::Value, sent: &serde_json::Value, gate
     }
 }
 
+/// The custom emojis of READY's servers (only the one with `id`, if given).
+fn ready_emojis(ready: &serde_json::Value, id: Option<Id>) -> Vec<discord::model::GuildEmoji> {
+    let id = id.map(|i| i.to_string());
+    let all = ready["guilds"].as_array().into_iter().flatten().flat_map(|g| g["emojis"].as_array().or_else(|| g["properties"]["emojis"].as_array()).into_iter().flatten());
+    all.filter(|e| id.as_deref().is_none_or(|id| e["id"].as_str() == Some(id))).filter_map(|e| serde_json::from_value(e.clone()).ok()).collect()
+}
+
 /// Where the last looked-up web client build number is kept between runs.
 fn client_build_file() -> Option<std::path::PathBuf> {
-    crate::accounts::config_dir().map(|d| d.join("client-build.json"))
+    crate::paths::config_dir().map(|d| d.join("client-build.json"))
 }
 
 /// Look the web client's build number up again after this long.
@@ -767,22 +834,32 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     let mut voice_bitrate: Option<u32> = None;
     // Discord hands back a token with each ack; the next ack sends it.
     let ack_token: std::sync::Arc<tokio::sync::Mutex<Option<String>>> = Default::default();
+    // Your presence, and the check of whether you're away (see `presence`).
+    let presence: crate::presence::Shared = Default::default();
+    tokio::spawn(crate::presence::watch(presence.clone()));
     // Rich Presence: the local discord-ipc pipe, and the games' activities as
     // they go into your presence (with a generation so a slow lookup can't
     // overwrite a newer update).
     let rpc_user: crate::rpc::SharedUser = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
-    let rpc_extra: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
     // "Listening to Spotify" (beside the games' activities), the token it is read with
     // (None: Spotify isn't connected or doesn't show as status; looked up again later)
     // and whether a look is under way.
     let spotify_now: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>> = Default::default();
     let spotify_token: std::sync::Arc<std::sync::Mutex<Option<(Option<String>, std::time::Instant)>>> = Default::default();
     let spotify_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Bumped by every login: a look started under the last account doesn't
+    // put its token or its track into the next one's.
+    let spotify_login = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let rpc_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    /// How many games' names are looked up (see `Command::RpcActivities`).
+    const MAX_RPC_APPS: usize = 32;
     let rpc_names: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
     let rpc_assets: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
     // Each application's uploaded pictures (asset key → ID), looked up once.
     let rpc_asset_ids: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, String>>>> = Default::default();
+    // Picture URLs Discord didn't take as external assets: not asked for again
+    // (a game repeating them would otherwise repeat the request each update).
+    let rpc_assets_failed: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Default::default();
     {
         let (user, em) = (rpc_user.clone(), em.clone());
         tokio::spawn(crate::rpc::serve(user, move |e| em.emit(Event::Rpc(e))));
@@ -791,7 +868,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     // Friend-list changes, one at a time and paced (see `relationship_queue`).
     let rel_queue = {
         let (tx, rx) = unbounded_channel::<RelJob>();
-        tokio::spawn(relationship_queue(rx, em.clone()));
+        tokio::spawn(relationship_queue(rx));
         tx
     };
     // Messages, one at a time and in order (see `send_queue`).
@@ -813,8 +890,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     h.abort();
                 }
                 em = base.for_session(session);
-                presence_cache::set_account(account);
                 http = Http::new(Some(token.clone()));
+                // The last account's Spotify token and track aren't this one's,
+                // nor are the games' activities still being looked up for it.
+                spotify_login.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                rpc_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut c) = spotify_token.lock() {
+                    *c = None;
+                }
+                if let Ok(mut s) = spotify_now.lock() {
+                    *s = None;
+                }
                 // Discord refusing the login on a request ends the session
                 // here as its gateway refusing it does (#153).
                 let refused = em.clone();
@@ -830,7 +916,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Ok(paths) = crate::diagnostics::dev_var("RUSTCORD_DUMP_API") {
                     let http = http.clone();
                     tokio::spawn(async move {
-                        let dir = directories::ProjectDirs::from("dev", "RustCord", "RustCord").map(|d| d.config_dir().join("api-dump"));
+                        let dir = crate::paths::config_dir().map(|d| d.join("api-dump"));
                         let Some(dir) = dir else { return };
                         let _ = std::fs::create_dir_all(&dir);
                         for (i, path) in paths.split('|').filter(|p| !p.is_empty()).enumerate() {
@@ -844,33 +930,18 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     });
                 }
                 let (gtx, grx) = unbounded_channel();
-                let (em2, http2, gtx2) = (em.clone(), http.clone(), gtx.clone());
+                // Connect as a fresh Discord web page does: with the status
+                // "unknown", so Discord keeps the account's own (an invisible
+                // account stays invisible); READY's settings follow. Nothing
+                // is asked of the API before READY: web doesn't, and a fresh
+                // login's first API request was where Discord ended it (#153).
+                let start = {
+                    let em = em.clone();
+                    presence.lock().map(|mut p| p.start(gtx.clone(), move || em.emit(Event::CustomStatusExpired))).unwrap_or_default()
+                };
+                let (em2, http2, presence2) = (em.clone(), http.clone(), presence.clone());
                 tokio::spawn(async move {
-                    // Connect with the status you had last time (cached); the
-                    // settings themselves come with READY. Without a cache
-                    // (first run), read them first, so an invisible account
-                    // never flashes online.
-                    let presence = match presence_cache::load() {
-                        Some(p) => p,
-                        None => match tokio::time::timeout(std::time::Duration::from_secs(6), http2.settings_proto()).await {
-                            Ok(Ok(s)) => {
-                                let p = gateway::presence_payload(&s.status, s.custom_status.as_ref());
-                                presence_cache::save(&p);
-                                em2.emit(Event::Settings(s));
-                                p
-                            }
-                            Ok(Err(e)) => {
-                                log::warn!("settings: couldn't read account settings: {e}");
-                                gateway::presence_payload("online", None)
-                            }
-                            Err(_) => {
-                                log::warn!("settings: timed out reading account settings");
-                                gateway::presence_payload("online", None)
-                            }
-                        },
-                    };
                     log::info!("gateway: connecting");
-                    let sent = presence.clone();
                     let emit = move |e: GatewayEvent| {
                         // Discord retires the old login as it hands over the new
                         // one: every request from here on sends the new one, not
@@ -883,30 +954,30 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         }
                         if let GatewayEvent::Dispatch { name, data } = &e {
                             if name == "READY" {
-                                settings_from_ready(data, &sent, &gtx2, &http2, &em2);
+                                settings_from_ready(data, &presence2, &http2, &em2);
                             }
                         }
                         em2.emit(Event::Gateway(e));
                     };
-                    gateway::run(token, presence, grx, emit).await;
+                    gateway::run(token, start, grx, emit).await;
                 });
                 gateway = Some(gtx);
             }
             Command::Token(token) => http.set_token(token),
-            Command::SetStatus { status, custom } => {
-                if let Some(g) = &gateway {
-                    let p = gateway::presence_payload(&status, custom.as_ref());
-                    presence_cache::save(&p);
-                    let mut extra = rpc_extra.lock().map(|e| e.clone()).unwrap_or_default();
-                    extra.extend(spotify_now.lock().ok().and_then(|s| s.clone()));
-                    let _ = g.send(gateway::presence_update(crate::rpc::compose(&p, &extra)));
+            Command::SetStatus { status, custom, emoji } => {
+                if let Ok(mut p) = presence.lock() {
+                    p.set_settings(crate::presence::Settings { status: status.clone(), custom: custom.clone(), emoji, afk_timeout: None });
                 }
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = http.save_status(&status, custom.as_ref()).await {
-                        em.emit(Event::Error(format!("Couldn't save your status: {e:#}")));
-                    }
+                    let error = http.save_status(&status, custom.as_ref()).await.err().map(|e| format!("{e:#}"));
+                    em.emit(Event::StatusSaved { error });
                 });
+            }
+            Command::PresenceSettings(s) => {
+                if let Ok(mut p) = presence.lock() {
+                    p.set_settings(s);
+                }
             }
             Command::Ack { channel, msg } => {
                 let (http, tok) = (http.clone(), ack_token.clone());
@@ -941,7 +1012,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             let result = http.user_profile(user, Some(guild)).await.map_err(|e| format!("{e:#}"));
                             em.emit(Event::Profile { user, guild: Some(guild), result });
                         }
-                        Err(e) => em.emit(Event::Error(format!("Couldn't change the role: {e:#}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't change the role: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }
@@ -950,7 +1021,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     match http.edit_channel(channel, patch).await {
                         Ok(()) => em.emit(Event::Info("Channel saved.".into())),
-                        Err(e) => em.emit(Event::Error(format!("Couldn't save the channel: {e:#}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't save the channel: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }
@@ -959,7 +1030,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     match http.delete_channel(channel).await {
                         Ok(()) => em.emit(Event::Info("Channel deleted.".into())),
-                        Err(e) => em.emit(Event::Error(format!("Couldn't delete the channel: {e:#}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't delete the channel: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }
@@ -968,7 +1039,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     match http.create_channel(guild, body).await {
                         Ok(_) => em.emit(Event::Info("Created.".into())),
-                        Err(e) => em.emit(Event::Error(format!("Couldn't create it: {e:#}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't create it: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }
@@ -976,15 +1047,42 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     use crate::features::AddServerRequest as R;
+                    // Discord's error code, and the error as text.
+                    let refused = |e| (discord::http::ApiError::code_of(&e), format!("{e:#}"));
                     let result = match &request {
-                        R::Create(body) => http.create_guild(body, captcha.as_ref()).await,
-                        R::Join { code, input, session } => http.join_invite(code, input, session.as_deref(), captcha.as_ref()).await,
+                        R::Create(body) => http.create_guild(body, captcha.as_ref()).await.map_err(refused),
+                        R::Join { code, input, session } => http.join_invite(code, input, session.as_deref(), captcha.as_ref()).await.map_err(refused),
+                        R::Accept { key, session, instance, context } => {
+                            let context: Vec<(&str, serde_json::Value)> = context.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                            let id = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse().ok()).map(Id);
+                            // The server joined, or (a group DM's invite) the channel.
+                            http.accept_invite(crate::invites::base_code(key), session.as_deref(), instance.as_deref(), &context, captcha.as_ref())
+                                .await
+                                .map_err(refused)
+                                .and_then(|v| id(&v["guild"]["id"]).or_else(|| id(&v["guild_id"])).or_else(|| id(&v["channel"]["id"])).ok_or((None, "Discord didn't say what was joined".to_string())))
+                        }
                     };
-                    let result = result.map_err(|e| format!("{e:#}"));
+                    let code = result.as_ref().err().and_then(|(code, _)| *code);
+                    let result = result.map_err(|(_, e)| e);
                     let captcha = result.as_ref().err().and_then(|e| crate::captcha_view::Challenge::from_error(e));
                     // Discord's own words, without "Discord returned 400:".
                     let result = result.map_err(|e| e.split_once(": ").filter(|(head, _)| head.starts_with("Discord returned")).map_or(e.clone(), |(_, why)| why.to_string()));
-                    em.emit(Event::AddServer { request, result, captcha });
+                    em.emit(Event::AddServer { request, result, captcha, code });
+                });
+            }
+            Command::LookupInvite { key, path, card } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    use crate::invites::Answer;
+                    let answer = match http.lookup_invite(&path, card).await {
+                        Ok(discord::http::InviteLookup::Answered { status, body }) => {
+                            let retry_after = body["retry_after"].as_f64();
+                            Answer::Status { status, body, retry_after }
+                        }
+                        Ok(discord::http::InviteLookup::Held(_)) => Answer::Held,
+                        Err(e) => Answer::Failed(format!("{e:#}")),
+                    };
+                    em.emit(Event::InviteLookedUp { key, answer });
                 });
             }
             Command::CreateInvite { channel, max_age, max_uses, temporary } => {
@@ -998,11 +1096,14 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let kind = SendKind::Invite { user, dm, content, nonce };
                 let _ = send_queue.send(SendJob { http: http.clone(), em: em.clone(), kind });
             }
-            Command::GuildSettings(guilds) => {
+            Command::GuildSettings { guilds, notify } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = http.guild_settings(guilds).await {
-                        em.emit(Event::Error(format!("Couldn't save the server setting: {e:#}")));
+                    let error = http.guild_settings(guilds).await.err().map(|e| format!("{e:#}"));
+                    match (notify, error) {
+                        (Some(guild), error) => em.emit(Event::GuildSettingsSaved { guild, error }),
+                        (None, Some(e)) => em.emit(Event::Error(crate::i18n::trf("Couldn't save the server setting: {e}", &[("e", &e)]))),
+                        (None, None) => {}
                     }
                 });
             }
@@ -1010,7 +1111,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     if let Err(e) = http.answer_message_request(channel, accept).await {
-                        em.emit(Event::Error(format!("Couldn't answer the message request: {e:#}")));
+                        em.emit(Event::Error(crate::i18n::trf("Couldn't answer the message request: {e}", &[("e", &format!("{e:#}"))])));
                     }
                 });
             }
@@ -1069,7 +1170,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     // Asked once: a second challenge means the answer wasn't taken.
                     match crate::captcha_view::Challenge::from_error(&error) {
                         Some(challenge) if captcha.is_none() => em.emit(Event::FriendRequestCaptcha { name, challenge }),
-                        Some(_) => em.emit(Event::FriendRequest(Err("Discord didn't accept the captcha. Try again.".into()))),
+                        Some(_) => em.emit(Event::FriendRequest(Err(crate::i18n::tr("Discord didn't accept the captcha. Try again.").into()))),
                         None => em.emit(Event::FriendRequest(Err(error))),
                     }
                 });
@@ -1090,7 +1191,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             let (quests, orbs) = tokio::join!(http.quests(), http.orb_balance());
                             em.emit(Event::Quests(quests.map(|q| (q, orbs.ok())).map_err(|e| format!("{e:#}"))));
                         }
-                        Err(e) => em.emit(Event::Error(format!("Couldn't accept the quest: {e:#}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't accept the quest: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }
@@ -1111,6 +1212,18 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, mute, deaf, false)));
                 }
             }
+            Command::VoiceMoved(channel) => {
+                if let Some((guild, at, mute, deaf)) = voice_where.as_mut() {
+                    *at = channel;
+                    // The new channel's call starts without the camera.
+                    if std::mem::take(&mut video_on) {
+                        em.emit(Event::Camera(Ok(None)));
+                        if let Some(g) = &gateway {
+                            let _ = g.send(GatewayCommand::Send(voice_state(*guild, Some(channel), *mute, *deaf, false)));
+                        }
+                    }
+                }
+            }
             Command::VoiceConnect { gen, user, session_id, token, endpoint, server, channel } => {
                 let cfg = voice::VoiceConfig { user_id: user.0, session_id, token, endpoint, server_id: server.0, channel_id: channel.0 };
                 let em2 = em.clone();
@@ -1119,7 +1232,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 // A call still running here was moved to another voice server: the
                 // streams being watched keep playing through the new one.
                 let handle = match call.take() {
-                    Some(old) => old.reconnect(cfg, rt, on_event),
+                    Some(old) => {
+                        // The camera's pictures went to the old call: it stops,
+                        // rather than show as on while nothing is sent.
+                        if std::mem::take(&mut video_on) {
+                            em.emit(Event::Camera(Ok(None)));
+                            if let (Some(g), Some((guild, channel, mute, deaf))) = (&gateway, &voice_where) {
+                                let _ = g.send(GatewayCommand::Send(voice_state(*guild, Some(*channel), *mute, *deaf, false)));
+                            }
+                        }
+                        old.reconnect(cfg, rt, on_event)
+                    }
                     None => voice::VoiceHandle::connect(cfg, rt, on_event),
                 };
                 if let Some((_, _, mute, deaf)) = voice_where {
@@ -1145,17 +1268,19 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::RpcActivities(list) => {
                 let gen = rpc_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                let (http, gw) = (http.clone(), gateway.clone());
-                let (extra_slot, gen_now, names, assets) = (rpc_extra.clone(), rpc_gen.clone(), rpc_names.clone(), rpc_assets.clone());
-                let spotify_slot = spotify_now.clone();
-                let asset_ids = rpc_asset_ids.clone();
+                let (http, presence) = (http.clone(), presence.clone());
+                let (gen_now, names, assets) = (rpc_gen.clone(), rpc_names.clone(), rpc_assets.clone());
+                let (asset_ids, failed) = (rpc_asset_ids.clone(), rpc_assets_failed.clone());
                 tokio::spawn(async move {
                     let mut out = Vec::new();
                     for (client_id, activity) in &list {
-                        // The application's name ("Playing <name>"), looked up once.
-                        let known = names.lock().ok().and_then(|n| n.get(client_id).cloned());
+                        // The application's name ("Playing <name>"), looked up once,
+                        // for a few dozen applications at most (any program on the
+                        // PC can connect, each with an ID of its choosing).
+                        let (known, full) = names.lock().map(|n| (n.get(client_id).cloned(), n.len() >= MAX_RPC_APPS)).unwrap_or((None, true));
                         let name = match known {
                             Some(n) => n,
+                            None if full => "a game".to_string(),
                             None => {
                                 let n = http
                                     .request(reqwest::Method::GET, &format!("/oauth2/applications/{client_id}/rpc"), None)
@@ -1170,17 +1295,21 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             }
                         };
                         // Image URLs become Discord "external assets" (mp:external/…).
-                        let wanted: Vec<String> = crate::rpc::image_urls(activity).into_iter().filter(|u| assets.lock().map(|a| !a.contains_key(u)).unwrap_or(true)).collect();
+                        let asked = |u: &String| assets.lock().map(|a| a.contains_key(u)).unwrap_or(true) || failed.lock().map(|f| f.contains(u)).unwrap_or(true);
+                        let wanted: Vec<String> = crate::rpc::image_urls(activity).into_iter().filter(|u| !asked(u)).collect();
                         if !wanted.is_empty() {
                             let body = serde_json::json!({ "urls": wanted });
-                            if let Ok(v) = http.request(reqwest::Method::POST, &format!("/applications/{client_id}/external-assets"), Some(body)).await {
-                                if let Ok(mut a) = assets.lock() {
-                                    for item in v.as_array().into_iter().flatten() {
-                                        if let (Some(url), Some(path)) = (item["url"].as_str(), item["external_asset_path"].as_str()) {
-                                            a.insert(url.to_string(), format!("mp:{path}"));
-                                        }
+                            let answer = http.request(reqwest::Method::POST, &format!("/applications/{client_id}/external-assets"), Some(body)).await;
+                            if let (Ok(v), Ok(mut a)) = (&answer, assets.lock()) {
+                                for item in v.as_array().into_iter().flatten() {
+                                    if let (Some(url), Some(path)) = (item["url"].as_str(), item["external_asset_path"].as_str()) {
+                                        a.insert(url.to_string(), format!("mp:{path}"));
                                     }
                                 }
+                            }
+                            let resolved = assets.lock().map(|a| a.clone()).unwrap_or_default();
+                            if let Ok(mut f) = failed.lock() {
+                                f.extend(wanted.into_iter().filter(|u| !resolved.contains_key(u)));
                             }
                         }
                         let mut map = assets.lock().map(|a| a.clone()).unwrap_or_default();
@@ -1200,6 +1329,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                                     }
                                     Err(e) => {
                                         log::warn!("rpc: couldn't list application {client_id}'s assets: {e:#}");
+                                        // (Not asked again: none, from now on.)
+                                        if let Ok(mut m) = asset_ids.lock() {
+                                            m.insert(client_id.clone(), Default::default());
+                                        }
                                         Default::default()
                                     }
                                 },
@@ -1208,17 +1341,14 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         }
                         out.push(crate::rpc::to_gateway(client_id, &name, activity, &map));
                     }
-                    if gen_now.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    if let Ok(mut e) = extra_slot.lock() {
-                        *e = out.clone();
-                    }
-                    out.extend(spotify_slot.lock().ok().and_then(|s| s.clone()));
-                    let base = presence_cache::load().unwrap_or_else(|| gateway::presence_payload("online", None));
-                    log::info!("rpc: {} activit{} in presence", out.len(), if out.len() == 1 { "y" } else { "ies" });
-                    if let Some(g) = gw {
-                        let _ = g.send(gateway::presence_update(crate::rpc::compose(&base, &out)));
+                    // (Checked under the lock a login's fresh presence takes: a
+                    // newer list, or another account, has taken over.)
+                    if let Ok(mut p) = presence.lock() {
+                        if gen_now.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        log::info!("rpc: {} game activit{} in presence", out.len(), if out.len() == 1 { "y" } else { "ies" });
+                        p.set_games(out);
                     }
                 });
             }
@@ -1263,8 +1393,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if spotify_busy.swap(true, SeqCst) {
                     continue;
                 }
-                let (http, gw, busy) = (http.clone(), gateway.clone(), spotify_busy.clone());
-                let (slot, cache, games) = (spotify_now.clone(), spotify_token.clone(), rpc_extra.clone());
+                let (http, presence, busy) = (http.clone(), presence.clone(), spotify_busy.clone());
+                let (slot, cache) = (spotify_now.clone(), spotify_token.clone());
+                let (login, started) = (spotify_login.clone(), spotify_login.load(SeqCst));
+                let same_login = move || login.load(SeqCst) == started;
                 tokio::spawn(async move {
                     let now = async {
                         if !share {
@@ -1290,7 +1422,9 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                                     }
                                 };
                                 if let Ok(mut c) = cache.lock() {
-                                    *c = Some((token.clone(), std::time::Instant::now()));
+                                    if same_login() {
+                                        *c = Some((token.clone(), std::time::Instant::now()));
+                                    }
                                 }
                                 token
                             }
@@ -1316,6 +1450,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     }
                     .await;
                     let changed = match slot.lock() {
+                        // Another account logged in meanwhile: not its track.
+                        Ok(_) if !same_login() => false,
                         Ok(mut s) => {
                             let changed = !crate::rpc::spotify_same(s.as_ref(), now.as_ref());
                             if changed {
@@ -1330,11 +1466,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             Some(a) => log::info!("spotify: listening to a track ({} ms long) in presence", a["timestamps"]["end"].as_u64().unwrap_or(0).saturating_sub(a["timestamps"]["start"].as_u64().unwrap_or(0))),
                             None => log::info!("spotify: nothing playing; removed from presence"),
                         }
-                        if let Some(g) = gw {
-                            let base = presence_cache::load().unwrap_or_else(|| gateway::presence_payload("online", None));
-                            let mut extra = games.lock().map(|e| e.clone()).unwrap_or_default();
-                            extra.extend(now);
-                            let _ = g.send(gateway::presence_update(crate::rpc::compose(&base, &extra)));
+                        // (Checked again under the lock a login's fresh presence takes.)
+                        if let Ok(mut p) = presence.lock() {
+                            if same_login() {
+                                p.set_spotify(now);
+                            }
                         }
                     }
                     busy.store(false, SeqCst);
@@ -1414,7 +1550,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     if let Err(e) = http.spotify_play(&track, position_ms).await {
-                        em.emit(Event::Error(format!("Listen Along: {e:#}")));
+                        em.emit(Event::Error(crate::i18n::trf("Listen Along: {e}", &[("e", &format!("{e:#}"))])));
                     }
                 });
             }
@@ -1466,6 +1602,38 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Api { tag, result });
                 });
             }
+            Command::ApiGetsPaced(gets) => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    for (tag, path) in gets {
+                        let result = http.request(reqwest::Method::GET, &path, None).await.map_err(|e| format!("{e:#}"));
+                        em.emit(Event::Api { tag, result });
+                        tokio::time::sleep(std::time::Duration::from_millis(50 + rand::random::<u64>() % 200)).await;
+                    }
+                });
+            }
+            Command::ApiSolved { tag, method, path, body, captcha } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = http.request_solved(method, &path, body, &captcha).await.map_err(|e| format!("{e:#}"));
+                    em.emit(Event::Api { tag, result });
+                });
+            }
+            Command::AckBulk(lists) => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    // (All at once, Discord answered "too many requests" to the later ones.)
+                    for read_states in lists {
+                        let body = serde_json::json!({ "read_states": read_states });
+                        let result = http.request(reqwest::Method::POST, "/read-states/ack-bulk", Some(body)).await.map_err(|e| format!("{e:#}"));
+                        let failed = result.is_err();
+                        em.emit(Event::Api { tag: "gm:ack".into(), result });
+                        if failed {
+                            break;
+                        }
+                    }
+                });
+            }
             Command::ApiReason { tag, method, path, body, reason } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
@@ -1475,6 +1643,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         .map(|b| if (0x20..0x7f).contains(&b) && b != b'%' { (b as char).to_string() } else { format!("%{b:02X}") })
                         .collect();
                     let result = http.request_with(method, &path, body, &[("X-Audit-Log-Reason", reason)]).await.map_err(|e| format!("{e:#}"));
+                    em.emit(Event::Api { tag, result });
+                });
+            }
+            Command::ApiContext { tag, method, path, body, context } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    use base64::Engine;
+                    let header = base64::engine::general_purpose::STANDARD.encode(context.to_string());
+                    let result = http.request_with(method, &path, body, &[("X-Context-Properties", header)]).await.map_err(|e| format!("{e:#}"));
                     em.emit(Event::Api { tag, result });
                 });
             }
@@ -1511,17 +1688,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
 
-            Command::FetchNitro => {
-                let (http, em) = (http.clone(), em.clone());
-                tokio::spawn(async move {
-                    em.emit(Event::Nitro(http.subscriptions().await.map_err(|e| format!("{e:#}"))));
-                });
-            }
             Command::LeaveGuild(guild) => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     if let Err(e) = http.leave_guild(guild).await {
-                        em.emit(Event::Error(format!("Couldn't leave the server: {e:#}")));
+                        em.emit(Event::Error(crate::i18n::trf("Couldn't leave the server: {e}", &[("e", &format!("{e:#}"))])));
                     }
                 });
             }
@@ -1530,7 +1701,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     match http.leave_group(channel, silent).await {
                         Ok(()) => em.emit(Event::GroupLeft(channel)),
-                        Err(e) => em.emit(Event::Error(format!("Couldn't leave the group: {e:#}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't leave the group: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }
@@ -1631,20 +1802,35 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::Relationship { user, add, location } => {
                 let op = if add { RelOp::Add } else { RelOp::Remove };
-                let _ = rel_queue.send(RelJob { http: http.clone(), user, op, location: Some(location) });
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op, location: Some(location) });
             }
             Command::AcceptStranger { user } => {
-                let _ = rel_queue.send(RelJob { http: http.clone(), user, op: RelOp::AcceptStranger, location: None });
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::AcceptStranger, location: None });
             }
             Command::AddFriendSolved { user, captcha, stranger } => {
-                let _ = rel_queue.send(RelJob { http: http.clone(), user, op: RelOp::Solved { captcha, stranger }, location: None });
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Solved { captcha, stranger }, location: None });
             }
+            Command::PageRequest { request, wanted, reply } => page_request(request, wanted, reply),
             Command::Logout { done } => {
                 if let Some(g) = gateway.take() {
                     let _ = g.send(GatewayCommand::Shutdown);
                 }
-                presence_cache::set_account(None);
+                if let Ok(mut p) = presence.lock() {
+                    p.stop();
+                }
                 tokio::spawn(end_session(std::mem::replace(&mut http, Http::new(None)), done));
+                if let Some(h) = registry.take() {
+                    h.abort();
+                }
+            }
+            Command::SessionOver => {
+                if let Some(g) = gateway.take() {
+                    let _ = g.send(GatewayCommand::Shutdown);
+                }
+                if let Ok(mut p) = presence.lock() {
+                    p.stop();
+                }
+                http = Http::new(None);
                 if let Some(h) = registry.take() {
                     h.abort();
                 }
@@ -1669,17 +1855,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::Edit { channel, id, content } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = http.edit_message(channel, id, &content).await {
-                        em.emit(Event::Error(format!("Couldn't edit message: {e:#}")));
-                    }
+                    let error = http.edit_message(channel, id, &content).await.err().map(|e| format!("{e:#}"));
+                    em.emit(Event::MessageChanged { channel, msg: id, deleted: false, error });
                 });
             }
             Command::Delete { channel, id } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = http.delete_message(channel, id).await {
-                        em.emit(Event::Error(format!("Couldn't delete message: {e:#}")));
-                    }
+                    let error = http.delete_message(channel, id).await.err().map(|e| format!("{e:#}"));
+                    em.emit(Event::MessageChanged { channel, msg: id, deleted: true, error });
                 });
             }
             Command::Typing(channel) => {
@@ -1692,7 +1876,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     if let Err(e) = http.react(channel, msg, &emoji, add).await {
-                        em.emit(Event::Error(format!("Couldn't update reaction: {e:#}")));
+                        em.emit(Event::ReactFailed { channel, msg, emoji, add, error: format!("{e:#}") });
                     }
                 });
             }
@@ -1716,7 +1900,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     match http.open_dm(user).await {
                         Ok(v) => em.emit(Event::DmOpened(v)),
-                        Err(e) => em.emit(Event::Error(format!("Couldn't open DM: {e}"))),
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't open DM: {e}", &[("e", &e)]))),
                     }
                 });
             }
@@ -1734,8 +1918,55 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
             Command::FetchTheme(url) => spawn_theme_fetch(http.plain_client().clone(), url, em.clone()),
+            Command::DetectedGame(game) => {
+                if let Ok(mut p) = presence.lock() {
+                    p.set_detected(game);
+                }
+            }
+            Command::FetchDetectables(etag) => {
+                let (client, em) = (http.plain_client().clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = fetch_detectables(&client, etag).await;
+                    if let Err(e) = &result {
+                        log::warn!("games: Discord's list of games didn't arrive: {e}");
+                    }
+                    em.emit(Event::DetectablesSaved(result));
+                });
+            }
         }
     }
+}
+
+/// Discord's list of detectable games, as Discord's apps ask for it (with
+/// the saved list's ETag), read and saved off the async threads.
+async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Result<usize, String> {
+    let url = crate::games::LIST_URL;
+    let sent = std::time::Instant::now();
+    let mut req = client.get(url);
+    if let Some(etag) = &etag {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+    }
+    let mut resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        discord::reqlog::record_media("GET", url, sent, Some(304), 0, None);
+        return tokio::task::spawn_blocking(|| crate::games::save_list(None)).await.map_err(|e| e.to_string())?;
+    }
+    if !status.is_success() {
+        discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), 0, None);
+        return Err(format!("Discord answered {status}"));
+    }
+    let new_etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len() + chunk.len() > crate::games::LIST_MAX_BYTES {
+            discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, Some("too big; not read".into()));
+            return Err("the list is too big".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, None);
+    tokio::task::spawn_blocking(move || crate::games::save_list(Some((&body, new_etag.as_deref())))).await.map_err(|e| e.to_string())?
 }
 
 pub fn spawn_theme_fetch(client: reqwest::Client, url: String, em: Emitter) {

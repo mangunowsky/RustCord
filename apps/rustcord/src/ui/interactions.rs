@@ -5,14 +5,13 @@
 
 use crate::app::RustCord;
 use crate::backend::Command;
-use crate::style::{icon, icon_font, medium, Theme};
+use crate::style::{bold_font, icon, icon_font, medium, Theme};
 use discord::model::{Component, Id, SelectOption, Upload, UploadData};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Key, Margin, Order, Rect, RichText, Sense, Stroke, Ui};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const BRAND: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
 /// A click that got no answer at all (connection trouble) gives up after this.
 const GIVE_UP: Duration = Duration::from_secs(15);
 
@@ -171,10 +170,6 @@ fn new_nonce() -> String {
     Id::from_timestamp_ms(now).0.to_string()
 }
 
-fn strong(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()))
-}
-
 /// Discord's three pulsing dots (a button or form waiting for its app).
 pub fn loading_dots(ui: &Ui, center: egui::Pos2, color: Color32) {
     let time = ui.input(|i| i.time);
@@ -214,15 +209,16 @@ impl RustCord {
     /// interaction of type 3, like the official client sends.
     pub(super) fn start_interaction(&mut self, channel: Id, msg: Id, component_type: u8, custom_id: String, values: Option<Vec<String>>) {
         self.open_select = None;
-        // One at a time, as in Discord (the controls are off meanwhile).
-        if self.interaction.is_some() {
+        // One at a time, as in Discord (the controls are off meanwhile), and
+        // none in a server you only preview (they're off there too).
+        if self.interaction.is_some() || self.store.lurking_in(channel) {
             return;
         }
         let Some(m) = self.store.message(channel, msg) else { return };
         let (application, flags) = (m.application_id.unwrap_or(m.author.id), m.flags);
         let nonce = new_nonce();
         let Some(mut body) = self.interaction_base(channel, application, &nonce) else {
-            self.toast("Not connected yet, try again in a moment.", true);
+            self.toast(crate::i18n::tr("Not connected yet, try again in a moment."), true);
             return;
         };
         let mut data = json!({ "component_type": component_type, "custom_id": custom_id });
@@ -255,7 +251,7 @@ impl RustCord {
                 self.bot_modal = None;
             } else if let Some(m) = &mut self.bot_modal {
                 m.submitting = None;
-                m.error = Some("Something went wrong. Try again.".into());
+                m.error = Some(crate::i18n::tr("Something went wrong. Try again.").into());
             }
             ours = true;
         }
@@ -295,7 +291,7 @@ impl RustCord {
                             id: id_of(&v["component"]),
                             label,
                             description,
-                            placeholder: child.placeholder.clone().unwrap_or_else(|| "Make a selection".into()),
+                            placeholder: child.placeholder.clone().unwrap_or_else(|| crate::i18n::tr("Make a selection").into()),
                             options: child.options.clone(),
                             min: child.min_values.unwrap_or(1) as usize,
                             max: child.max_values.unwrap_or(1).max(1) as usize,
@@ -315,9 +311,9 @@ impl RustCord {
         self.bot_modal = Some(BotModal {
             id: d["id"].as_str().unwrap_or_default().to_string(),
             custom_id: d["custom_id"].as_str().unwrap_or_default().to_string(),
-            title: d["title"].as_str().unwrap_or("Form").to_string(),
+            title: d["title"].as_str().unwrap_or(crate::i18n::tr("Form")).to_string(),
             application,
-            app_name: app["name"].as_str().unwrap_or("this app").to_string(),
+            app_name: app["name"].as_str().unwrap_or(crate::i18n::tr("this app")).to_string(),
             app_icon,
             channel,
             fields,
@@ -349,11 +345,7 @@ impl RustCord {
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut submit = false;
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("bot_modal_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            let (_, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(178));
-            close |= r.clicked();
-        });
+        close |= crate::style::backdrop(ctx, "bot_modal_dim", Order::Foreground, 178).clicked();
         egui::Area::new(egui::Id::new("bot_modal")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
             Frame::none()
@@ -374,7 +366,7 @@ impl RustCord {
                         x += 36.0;
                     }
                     let p = ui.painter_at(Rect::from_min_max(pos2(x, head.top()), pos2(head.right() - 44.0, head.bottom())));
-                    super::paint_text_emoji(ui, &p, pos2(x, head.center().y), &modal.title, strong(24.0), t.header_primary);
+                    super::paint_text_emoji(ui, &p, pos2(x, head.center().y), &modal.title, bold_font(24.0), t.header_primary);
                     let xr = Rect::from_center_size(pos2(head.right() - 4.0, head.top() + 4.0), vec2(40.0, 40.0));
                     let xb = ui.interact(xr, egui::Id::new("bot_modal_close"), Sense::click());
                     if xb.hovered() {
@@ -406,16 +398,16 @@ impl RustCord {
                         let bw = (w - 8.0) / 2.0;
                         let (r, b) = ui.allocate_exact_size(vec2(bw, 40.0), Sense::click());
                         ui.painter().rect(r, 8.0, crate::style::rgba(151, 151, 159, if b.hovered() { 51 } else { 31 }), Stroke::new(1.0_f32, crate::style::overlay(0.04)));
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Cancel", medium(16.0), Color32::from_rgb(251, 251, 251));
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("Cancel"), medium(16.0), Color32::from_rgb(251, 251, 251));
                         close |= b.on_hover_cursor(CursorIcon::PointingHand).clicked();
                         let on = ready && !busy;
                         let (r, b) = ui.allocate_exact_size(vec2(bw, 40.0), if on { Sense::click() } else { Sense::hover() });
-                        let fill = if b.hovered() && on { Color32::from_rgb(0x47, 0x52, 0xc4) } else { BRAND };
+                        let fill = if b.hovered() && on { t.accent_hover() } else { t.accent };
                         ui.painter().rect(r, 8.0, fill.gamma_multiply(if on || busy { 1.0 } else { 0.5 }), Stroke::new(1.0_f32, crate::style::rgba(255, 255, 255, 20)));
                         if busy {
                             loading_dots(ui, r.center(), Color32::WHITE);
                         } else {
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Submit", medium(16.0), Color32::WHITE.gamma_multiply(if on { 1.0 } else { 0.6 }));
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("Submit"), medium(16.0), Color32::WHITE.gamma_multiply(if on { 1.0 } else { 0.6 }));
                         }
                         submit |= b.on_hover_cursor(if on { CursorIcon::PointingHand } else { CursorIcon::NotAllowed }).clicked();
                         submit &= on;
@@ -434,7 +426,7 @@ impl RustCord {
     fn submit_bot_modal(&mut self, modal: &mut BotModal) {
         let nonce = new_nonce();
         let Some(mut body) = self.interaction_base(modal.channel, modal.application, &nonce) else {
-            modal.error = Some("Not connected yet, try again in a moment.".into());
+            modal.error = Some(crate::i18n::tr("Not connected yet, try again in a moment.").into());
             return;
         };
         let with_id = |mut v: Value, id: &Option<u64>| {
@@ -597,13 +589,13 @@ fn warning(ui: &mut Ui, t: &Theme, app: &str) {
                 let c = pos2(r.left() + 8.0, r.center().y);
                 let tri = vec![pos2(c.x, c.y - 7.0), pos2(c.x + 8.0, c.y + 6.5), pos2(c.x - 8.0, c.y + 6.5)];
                 ui.painter().add(egui::Shape::convex_polygon(tri, Color32::from_rgb(240, 178, 50), Stroke::NONE));
-                ui.painter().text(pos2(c.x, c.y + 1.5), Align2::CENTER_CENTER, "!", strong(10.0), Color32::from_rgb(40, 30, 0));
+                ui.painter().text(pos2(c.x, c.y + 1.5), Align2::CENTER_CENTER, "!", bold_font(10.0), Color32::from_rgb(40, 30, 0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     let text = |s: &str| RichText::new(s).size(14.0).line_height(Some(18.0)).color(t.header_primary);
-                    ui.label(text("This form will be submitted to "));
+                    ui.label(text(crate::i18n::tr("This form will be submitted to ")));
                     ui.label(text(app).family(egui::FontFamily::Name(crate::style::BOLD.into())));
-                    ui.label(text(". Do not share passwords or other sensitive information."));
+                    ui.label(text(crate::i18n::tr(". Do not share passwords or other sensitive information.")));
                 });
             });
         });
@@ -642,7 +634,7 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
             let focused = ui.memory(|m| m.has_focus(id));
             let out = Frame::none()
                 .fill(Color32::from_black_alpha(31))
-                .stroke(Stroke::new(1.0_f32, if focused { BRAND } else { crate::style::overlay(0.2) }))
+                .stroke(Stroke::new(1.0_f32, if focused { t.accent } else { crate::style::overlay(0.2) }))
                 .rounding(8.0)
                 .inner_margin(Margin::symmetric(12.0, 9.0))
                 .show(ui, |ui| {
@@ -663,7 +655,7 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
             let shown: Vec<&str> = options.iter().filter(|o| picked.contains(&o.value)).map(|o| o.label.as_str()).collect();
             let text = if shown.is_empty() { placeholder.clone() } else { shown.join(", ") };
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if busy { Sense::hover() } else { Sense::click() });
-            ui.painter().rect(rect, 8.0, Color32::from_black_alpha(31), Stroke::new(1.0_f32, if *open { BRAND } else { crate::style::overlay(0.2) }));
+            ui.painter().rect(rect, 8.0, Color32::from_black_alpha(31), Stroke::new(1.0_f32, if *open { t.accent } else { crate::style::overlay(0.2) }));
             let p = ui.painter_at(rect.shrink2(vec2(12.0, 0.0)));
             super::paint_text_emoji(ui, &p, pos2(rect.left() + 12.0, rect.center().y), &text, medium(16.0), if shown.is_empty() { t.text_muted } else { t.text_normal });
             ui.painter().text(pos2(rect.right() - 17.0, rect.center().y), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(11.0), t.interactive_normal);
@@ -683,12 +675,12 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
                             }
                             let p = ui.painter_at(r.shrink2(vec2(8.0, 0.0)));
                             let y = if o.description.is_some() { r.top() + 17.0 } else { r.center().y };
-                            super::paint_text_emoji(ui, &p, pos2(r.left() + 10.0, y), &o.label, strong(14.0), t.header_primary);
+                            super::paint_text_emoji(ui, &p, pos2(r.left() + 10.0, y), &o.label, bold_font(14.0), t.header_primary);
                             if let Some(d) = &o.description {
                                 super::paint_text_emoji(ui, &p, pos2(r.left() + 10.0, r.top() + 39.0), d, FontId::proportional(14.0), t.text_muted);
                             }
                             if on {
-                                ui.painter().text(pos2(r.right() - 18.0, r.center().y), Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), BRAND);
+                                ui.painter().text(pos2(r.right() - 18.0, r.center().y), Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), t.accent);
                             }
                             if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 if on {
@@ -823,7 +815,7 @@ fn file_chip(ui: &mut Ui, t: &Theme, r: Rect, id: egui::Id, path: &std::path::Pa
         ui.painter().rect_filled(pop.shrink(2.0), 6.0, t.bg_hover);
     }
     ui.painter().text(pop.center(), Align2::CENTER_CENTER, icon::DELETE, icon_font(16.0), if b.hovered() { t.danger } else { t.interactive_normal });
-    b.on_hover_text("Remove").on_hover_cursor(CursorIcon::PointingHand).clicked()
+    b.on_hover_text(crate::i18n::tr("Remove")).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 
 use crate::app::RustCord;
 use crate::backend::Command;
-use eframe::egui::{self, vec2, Align2, Button, Color32, Frame, Order, RichText, Sense};
+use eframe::egui::{self, vec2, Align2, Color32, Frame, Order, RichText, Sense};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
@@ -47,9 +47,27 @@ impl CameraState {
     }
 
     /// A new call: its cameras replace the last call's.
-    pub fn set_feeds(&mut self, feeds: Arc<voice::CameraFeeds>) {
+    pub fn set_feeds(&mut self, feeds: Arc<voice::CameraFeeds>, hidden: &std::collections::HashSet<u64>) {
+        feeds.set_hidden(hidden.iter().copied());
         self.feeds = Some(feeds);
         self.remote.clear();
+    }
+
+    /// Cameras hidden on this screen changed ("Disable Video"): those stop
+    /// being decoded.
+    pub fn set_hidden(&mut self, hidden: &std::collections::HashSet<u64>) {
+        if let Some(f) = &self.feeds {
+            f.set_hidden(hidden.iter().copied());
+        }
+        self.remote.retain(|user, _| !hidden.contains(user));
+    }
+
+    /// The call is over: its cameras' last pictures (3.5 MB apiece at 720p,
+    /// and a texture each) go now, not when the next call replaces them.
+    pub fn clear_call(&mut self) {
+        if self.feeds.take().is_some() || !self.remote.is_empty() {
+            self.remote.clear();
+        }
     }
 
     /// `user`'s camera picture, while their camera is on and a picture has arrived.
@@ -119,7 +137,7 @@ impl RustCord {
                 log::warn!("camera: {e}");
                 self.camera.on = None;
                 self.camera.texture = None;
-                self.toast(format!("Couldn't turn on your camera: {e}"), true);
+                self.toast(crate::i18n::trf("Couldn't turn on your camera: {e}", &[("e", &e)]), true);
             }
         }
     }
@@ -156,6 +174,13 @@ impl RustCord {
         self.camera.devices_rx = Some(rx);
     }
 
+    /// Forget the camera list, so it is listed again when next shown (cameras on macOS
+    /// were turned on or off).
+    pub fn forget_camera_devices(&mut self) {
+        self.camera.devices = None;
+        self.camera.devices_rx = None;
+    }
+
     pub fn camera_listing(&self) -> bool {
         self.camera.devices.is_none()
     }
@@ -173,7 +198,7 @@ impl RustCord {
             let wake = ctx.clone();
             let opened = device
                 .or_else(|| voice::cameras().into_iter().next().map(|c| c.id))
-                .ok_or_else(|| "No camera is connected".to_string())
+                .ok_or_else(|| crate::i18n::tr("No camera is connected").to_string())
                 .and_then(|id| voice::Camera::open(&id, move || wake.request_repaint()));
             let _ = tx.send(opened);
             ctx.request_repaint();
@@ -205,8 +230,19 @@ impl RustCord {
         self.camera.test_texture.clone()
     }
 
-    /// Each frame: a test nobody is looking at lets go of the camera.
+    /// Each frame: a test nobody is looking at lets go of the camera, and a camera that
+    /// stopped by itself (unplugged, or used by another app) says why.
     pub fn camera_tick(&mut self) {
+        if let Some(e) = self.camera.on.as_ref().and_then(|c| c.failure()) {
+            log::warn!("camera: {e}");
+            self.stop_camera();
+            self.toast(crate::i18n::tr(e).to_string(), true);
+        }
+        if let Some(e) = self.camera.test.as_ref().and_then(|c| c.failure()) {
+            log::warn!("camera test: {e}");
+            self.stop_camera_test();
+            self.camera.test_error = Some(crate::i18n::tr(e).to_string());
+        }
         let looking = self.camera.confirm || (self.settings_open && self.settings_tab == crate::app::SettingsTab::VoiceVideo);
         if self.camera.testing() && !looking {
             self.stop_camera_test();
@@ -222,23 +258,18 @@ impl RustCord {
             return;
         }
         let t = self.theme.clone();
-        let screen = ctx.screen_rect();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut turn_on = false;
-        egui::Area::new(egui::Id::new("camera_confirm_bg")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(170));
-            close |= resp.clicked();
-        });
+        close |= crate::style::backdrop(ctx, "camera_confirm_bg", Order::Foreground, 170).clicked();
         let picture = self.camera_test_texture(ctx);
         let error = self.camera.test_error.clone();
         egui::Area::new(egui::Id::new("camera_confirm")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
             Frame::none().fill(t.bg_primary).rounding(12.0).stroke(egui::Stroke::new(1.0_f32, t.border_subtle)).inner_margin(24.0).show(ui, |ui| {
                 ui.set_width(440.0);
-                ui.label(RichText::new("Camera Preview").font(crate::style::medium(20.0)).color(t.header_primary));
+                ui.label(RichText::new(crate::i18n::tr("Camera Preview")).font(crate::style::medium(20.0)).color(t.header_primary));
                 ui.add_space(4.0);
-                ui.label(RichText::new("This is what others in the call will see.").size(14.0).color(t.text_muted));
+                ui.label(RichText::new(crate::i18n::tr("This is what others in the call will see.")).size(14.0).color(t.text_muted));
                 ui.add_space(16.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(440.0, 247.5), Sense::hover());
                 ui.painter().rect_filled(rect, 8.0, Color32::BLACK);
@@ -252,16 +283,15 @@ impl RustCord {
                         ui.painter().text(rect.center(), Align2::CENTER_CENTER, e, egui::FontId::proportional(14.0), t.text_muted);
                     }
                     (None, None) => {
-                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Starting your camera…", egui::FontId::proportional(14.0), t.text_muted);
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Starting your camera…"), egui::FontId::proportional(14.0), t.text_muted);
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                     }
                 }
                 ui.add_space(20.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let go = ui.add_enabled(error.is_none(), Button::new(RichText::new("Turn On Camera").font(crate::style::medium(14.0)).color(Color32::WHITE)).fill(Color32::from_rgb(88, 101, 242)).rounding(8.0).min_size(vec2(0.0, 38.0)));
-                    turn_on = go.clicked();
-                    ui.add_space(8.0);
-                    if ui.add(Button::new(RichText::new("Cancel").font(crate::style::medium(14.0)).color(t.header_primary)).frame(false).min_size(vec2(70.0, 38.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    turn_on = crate::ui::button::Button::primary("Turn On Camera").enabled(error.is_none()).show(ui, &t).clicked();
+                    if crate::ui::button::text_button(ui, "Cancel", 14.0, t.header_primary).clicked() {
                         close = true;
                     }
                 });
@@ -276,10 +306,19 @@ impl RustCord {
         }
     }
 
-    /// `user`'s camera picture in the call: yours from your camera, others' as they arrive.
-    fn camera_picture(&mut self, ctx: &egui::Context, user: discord::model::Id) -> Option<egui::TextureHandle> {
+    /// `user`'s camera picture in the call: yours from your camera (unless "Show My Own
+    /// Camera" is off: Discord's "Disable Video" on yourself), others' as they arrive
+    /// (none for someone whose video you disabled).
+    pub(crate) fn camera_picture(&mut self, ctx: &egui::Context, user: discord::model::Id) -> Option<egui::TextureHandle> {
         if Some(user) == self.store.me_id() {
-            self.camera_texture(ctx)
+            if self.voice_ui.video_disabled(user) {
+                None
+            } else {
+                self.camera_texture(ctx)
+            }
+        } else if self.voice_ui.video_disabled(user) {
+            self.camera.remote.remove(&user.0);
+            None
         } else {
             self.camera.remote_texture(ctx, user.0)
         }
@@ -321,7 +360,7 @@ impl RustCord {
             .nick_in(gid, self.current_channel, user)
             .or_else(|| self.store.users.get(&user).or(self.store.me.as_ref().filter(|m| m.id == user)).map(|u| u.display_name().to_string()))
             .unwrap_or_default();
-        let g = p.layout_no_wrap(name, egui::FontId::new(12.5, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
+        let g = p.layout_no_wrap(name, crate::style::bold_font(12.5), Color32::WHITE);
         let label = egui::Rect::from_min_size(egui::pos2(stage.left() + 8.0, stage.bottom() - 30.0), vec2(g.size().x + 16.0, 22.0));
         p.rect_filled(label, 6.0, Color32::from_black_alpha(170));
         p.galley(egui::pos2(label.left() + 8.0, label.center().y - g.size().y / 2.0), g, Color32::WHITE);
