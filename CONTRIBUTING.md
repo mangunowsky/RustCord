@@ -37,16 +37,19 @@ cargo clippy --workspace   # lints
 Use demo mode for UI work: it needs no account and comes with servers, channels, messages and
 embeds to try things on. Debug builds also turn on the developer switches (`RUSTCORD_DEV_*`, `RUSTCORD_DUMP_*`).
 
-Every pull request is built and tested on Linux and macOS by GitHub Actions
-([linux.yml](.github/workflows/linux.yml), [macos.yml](.github/workflows/macos.yml)). A first
-pull request from a new contributor waits until the maintainer approves its run.
+Build failing? The README lists the [usual causes and their fixes](README.md#build-problems).
+
+Every pull request is built and tested on Windows, Linux and macOS by GitHub Actions
+([windows.yml](.github/workflows/windows.yml), [linux.yml](.github/workflows/linux.yml),
+[macos.yml](.github/workflows/macos.yml)). A first pull request from a new contributor waits
+until the maintainer approves its run.
 
 ## What RustCord cares about
 
 **1. Light and fast.** Using less RAM and CPU than the official app is the whole point. Avoid
 needless allocations, clones, polling and work done every frame that could be done once. If a
-change could cost memory or CPU, measure before and after (Settings → Performance → Process
-Viewer, or Task Manager) and put the numbers in the pull request.
+change could cost memory or CPU, measure before and after (Settings → Process Viewer, or
+Task Manager) and put the numbers in the pull request.
 
 **2. Looks and works like Discord.** Sizes, colours, icons, strings and behaviour are taken from
 Discord's web client and rebuilt natively with egui. The interface is never a web page: the only
@@ -84,13 +87,14 @@ code, commented-out blocks, debug output, experiments or personal paths behind. 
 The README's [Writing a plugin](README.md#rencord) shows the plugin API. A plugin lives in
 `crates/rencord/src/plugins/` and is registered in `plugins::builtin()`.
 
-- Plugins start switched off (`default_enabled: false`). Anything that relaxes a safety prompt,
-  like AlwaysTrust, must stay off by default.
+- New plugins start switched off (`default_enabled: false`). Anything that relaxes a safety
+  prompt, like AlwaysTrust, must stay off by default.
 - A port keeps the Vencord plugin's name and, where they make sense, its settings, and sets
   `vencord_equivalent`.
 - Credit yourself in `authors`, after "RustCord".
-- Plugins don't send requests the web client wouldn't send. Opening a page in the user's browser
-  (like Translate does) is fine.
+- Plugins don't send Discord requests the web client wouldn't send, and contact another host
+  only when the user turns them on and the README lists it (like Translate's language downloads).
+  Opening a page in the user's browser (like ReverseImageSearch does) is fine.
 - Add the plugin to the Rencord table in the README.
 
 ## Pull requests

@@ -118,6 +118,17 @@ fn stream_dave_group_follows_the_rtc_server() {
     assert!(!h264_selected(&json!({})));
 }
 
+#[test]
+fn stream_wants_follow_primary_sources_only() {
+    let mut receivers = Receivers::default();
+    receivers.announce(1, 51).unwrap();
+    receivers.announce_rtx(51, 52).unwrap();
+    receivers.announce(1, 53).unwrap();
+    assert_eq!(stream_sink_wants(&receivers)["d"], json!({"any":100,"51":100,"53":100}));
+    receivers.retain_user_sources(1, &[53]);
+    assert_eq!(stream_sink_wants(&receivers)["d"], json!({"any":100,"53":100}));
+}
+
 #[tokio::test]
 async fn local_stream_sender_and_viewer_deliver_audio_and_video() {
     timeout(Duration::from_secs(20), exchange())
@@ -152,6 +163,7 @@ async fn exchange() {
         stats: Arc::default(),
     };
     let sender_url = url.clone();
+    let (changes_tx, changes) = tokio::sync::mpsc::channel(1);
     let (sender_status, mut sender_statuses) = tokio::sync::mpsc::unbounded_channel();
     let sender = tokio::spawn(async move {
         run_stream(
@@ -165,6 +177,7 @@ async fn exchange() {
             },
             sender_url,
             true,
+            Some(changes),
         )
         .await
     });
@@ -187,6 +200,7 @@ async fn exchange() {
             },
             url,
             true,
+            None,
         )
         .await
     });
@@ -219,6 +233,16 @@ async fn exchange() {
         ))
         .await
         .unwrap();
+    // Subscribe before the sender announces its video source.
+    let receiver = message(&mut view_ws).await;
+    let receiver: Value = serde_json::from_str(receiver.to_text().unwrap()).unwrap();
+    assert_eq!(
+        receiver,
+        json!({"op":12,"d":{"audio_ssrc":42,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})
+    );
+    let subscription = message(&mut view_ws).await;
+    let subscription: Value = serde_json::from_str(subscription.to_text().unwrap()).unwrap();
+    assert_eq!(subscription, json!({"op":15,"d":{"any":100}}));
     loop {
         let announcement = message(&mut send_ws).await;
         let mut value: Value = serde_json::from_str(announcement.to_text().unwrap()).unwrap();
@@ -239,24 +263,10 @@ async fn exchange() {
             break;
         }
     }
-    // Fence the viewer's SSRC mapping before forwarding UDP; arrival order of the
-    // independent WebSocket and UDP transports is not otherwise guaranteed.
-    let receiver = message(&mut view_ws).await;
-    let receiver: Value = serde_json::from_str(receiver.to_text().unwrap()).unwrap();
-    assert_eq!(
-        receiver,
-        json!({"op":12,"d":{"audio_ssrc":42,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})
-    );
+    // Forward video only once the viewer explicitly requests the announced source.
     let subscription = message(&mut view_ws).await;
     let subscription: Value = serde_json::from_str(subscription.to_text().unwrap()).unwrap();
-    assert_eq!(subscription, json!({"op":15,"d":{"any":100}}));
-    view_ws
-        .send(Message::Ping(b"mapped".to_vec().into()))
-        .await
-        .unwrap();
-    assert!(
-        matches!(message(&mut view_ws).await, Message::Pong(data) if data.as_ref() == b"mapped")
-    );
+    assert_eq!(subscription, json!({"op":15,"d":{"any":100,"51":100}}));
     // An SFU probe has authenticated transport timing, but no valid DAVE media.
     // Exercise the actual UDP -> extension -> feedback path without admitting it
     // to media reconstruction or the primary source's reception report.
@@ -422,6 +432,36 @@ async fn exchange() {
         (picture.width, picture.height, picture.rgba.len()),
         (320, 240, 320 * 240 * 4)
     );
+    // Another source and quality mid-stream: the same connection announces them again, with
+    // the same SSRCs, and the capture's frames carry on.
+    changes_tx
+        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false })
+        .await
+        .unwrap();
+    let announcement = loop {
+        let value: Value = serde_json::from_str(message(&mut send_ws).await.to_text().unwrap()).unwrap();
+        if value["op"] == 12 {
+            break value;
+        }
+        assert_eq!(value["op"], 5);
+    };
+    assert_eq!((announcement["d"]["audio_ssrc"].as_u64(), announcement["d"]["video_ssrc"].as_u64()), (Some(41), Some(51)));
+    let stream = &announcement["d"]["streams"][0];
+    assert_eq!((&stream["max_resolution"]["width"], &stream["max_resolution"]["height"], &stream["max_framerate"]), (&json!(640), &json!(480), &json!(15)));
+    let new_timestamp = 90_000_000;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let _ = frames_tx.try_send(EncodedFrame { data: encoded.clone(), timestamp: new_timestamp, keyframe: true });
+            }
+            result = send_udp.recv_from(&mut packet) => {
+                let (length, _) = result.unwrap();
+                if length != 8 && transport.open(&packet[..length]).is_some_and(|rtp| rtp.payload_type == 101 && rtp.timestamp == new_timestamp) {
+                    break;
+                }
+            }
+        }
+    }
     send_ws.close(None).await.unwrap();
     view_ws.close(None).await.unwrap();
     assert_eq!(
@@ -479,6 +519,7 @@ async fn capture_failure_ends_the_stream_with_its_reason() {
         |_| {},
         url,
         true,
+        None,
     ));
     let (tcp, _) = listener.accept().await.unwrap();
     let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();

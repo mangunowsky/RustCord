@@ -47,6 +47,9 @@ pub(crate) const PEER_GRACE: Duration = Duration::from_millis(500);
 /// IP discovery probes repeat this often until the reply arrives (one lost datagram must
 /// not fail the join).
 pub(crate) const DISCOVERY_RETRY: Duration = Duration::from_secs(1);
+/// How long a resumed call waits for a sign that its UDP path still works.
+const PATH_TIMEOUT: Duration = Duration::from_secs(5);
+const PATH_LOST: &str = "Voice audio path lost after a network change";
 /// Waits before each further attempt to open the voice WebSocket, initially or to resume:
 /// a network blip (Wi-Fi roam, DNS hiccup) must not end the call, while the total stays
 /// within the time Discord keeps a voice session resumable.
@@ -284,6 +287,8 @@ struct CameraDecoder {
     queue: crate::video_receive::DecoderQueue,
     lost: crate::video_receive::Lost,
     reference_source: Option<u32>,
+    /// (For whether the camera is hidden on this screen.)
+    feeds: Arc<crate::CameraFeeds>,
 }
 
 type CameraDecoders = std::collections::HashMap<u64, CameraDecoder>;
@@ -300,12 +305,20 @@ fn decode_cameras(
     while let Some(received) = first.take().or_else(|| receivers.pop_timed()) {
         let user = received.user;
         let Some(decoder) = decoders.get_mut(&user) else { continue };
+        if decoder.feeds.is_hidden(user) {
+            // Nothing is decoded, so no keyframe is asked for either (a lost
+            // packet would otherwise ask once a second for the whole call).
+            // Shown again, the decoder starts over from one (below).
+            decoder.reference_source = None;
+            receivers.forget_keyframe(user);
+            continue;
+        }
         let same_source = decoder.reference_source == Some(received.source);
         if !same_source {
             receivers.require_keyframe(user);
         }
         let allow_prediction = same_source && decoder.queue.counters.pictures.load(std::sync::atomic::Ordering::Relaxed) != 0;
-        let Some(frame) = crate::stream::decrypt_video(receivers, dave, user, &received.data, allow_prediction) else { continue };
+        let Some(frame) = crate::stream::decrypt_video(receivers, dave, &received, allow_prediction) else { continue };
         let keyframe = frame.keyframe;
         if matches!(crate::video_receive::offer(&decoder.queue, frame), Ok(true)) {
             if keyframe {
@@ -334,6 +347,7 @@ fn receive_camera(
         return;
     }
     reports.receive(rtp.ssrc, rtp.sequence, rtp.timestamp, std::time::Instant::now());
+    receivers.orient(rtp.ssrc, rtp.sequence, rtp.rotation);
     let first = receivers.push_timed(rtp.ssrc, rtp.sequence, rtp.timestamp, rtp.marker, &rtp.payload);
     decode_cameras(receivers, dave, decoders, first);
 }
@@ -460,6 +474,19 @@ pub(crate) async fn send(ws: &mut Socket, message: Message) -> Result<(), &'stat
         .map_err(|_| "Voice signaling write timed out")?
         .map_err(|_| "Voice signaling disconnected")
 }
+/// Media sink wants (op 15) as Discord web sends them: every source at
+/// `any` quality, but the cameras hidden on this screen ("Disable Video") at
+/// 0, so the server stops forwarding them. Written out by hand for web's key
+/// order (a JS object lists number keys first, ascending, then `any`).
+fn sink_wants(unwanted: &[u32]) -> String {
+    let mut d = String::from("{");
+    for ssrc in unwanted {
+        d.push_str(&format!("\"{ssrc}\":0,"));
+    }
+    d.push_str("\"any\":100}");
+    format!("{{\"op\":15,\"d\":{d}}}")
+}
+
 pub(crate) async fn json_send(ws: &mut Socket, value: Value) -> Result<(), &'static str> {
     send(ws, Message::Text(value.to_string().into())).await
 }
@@ -550,6 +577,47 @@ pub(crate) fn discovery(packet: &[u8], ssrc: u32) -> Result<(IpAddr, u16), &'sta
         return Err("Invalid voice discovery port");
     }
     Ok((address, port))
+}
+/// Whether the UDP path survived what cut the signaling socket. When a VPN connects or
+/// the network changes, the socket can resume while the voice server keeps sending audio
+/// to the old address: the call looks connected, with nobody heard either way. After a
+/// resume the server is asked again for the client's external address; the same address
+/// or authentic media proves the path, anything else ends the call so it is rejoined.
+struct PathCheck {
+    external: Option<(IpAddr, u16)>,
+    until: Option<Instant>,
+    next_probe: Instant,
+}
+impl PathCheck {
+    fn start(&mut self, now: Instant) {
+        self.until = Some(now + PATH_TIMEOUT);
+        self.next_probe = now;
+    }
+    fn tick(&mut self, now: Instant, socket: &UdpSocket, ssrc: u32) -> Result<(), &'static str> {
+        let Some(until) = self.until else { return Ok(()) };
+        if now >= until {
+            return Err(PATH_LOST);
+        }
+        if now >= self.next_probe {
+            let _ = socket.try_send(&discovery_request(ssrc));
+            self.next_probe = now + DISCOVERY_RETRY;
+        }
+        Ok(())
+    }
+    fn arrived(&mut self, packet: &[u8], ssrc: u32, crypto: &Encryption) -> Result<(), &'static str> {
+        if self.until.is_none() {
+            return Ok(());
+        }
+        if let Ok(external) = discovery(packet, ssrc) {
+            if self.external != Some(external) {
+                return Err(PATH_LOST);
+            }
+            self.until = None;
+        } else if crypto.open(packet).is_some() {
+            self.until = None;
+        }
+        Ok(())
+    }
 }
 /// Whether a heartbeat acknowledgement names the latest outstanding nonce or one of the
 /// `missed` heartbeats sent before it; a late acknowledgement still proves liveness.
@@ -701,6 +769,10 @@ pub(crate) async fn run(
     let mut receive_reports = crate::video_feedback::ReceiveReports::new(std::time::Instant::now());
     let mut transport_feedback = crate::transport_feedback::TransportFeedback::new(std::time::Instant::now());
     let mut next_sink_wants = Instant::now();
+    // Video SSRCs of cameras hidden here (sorted), wanted at quality 0.
+    let mut unwanted: Vec<u32> = Vec::new();
+    // Users whose cameras are hidden here (sorted), as of the last look.
+    let mut hidden_before: Vec<u64> = Vec::new();
     let mut next_receive_report = Instant::now();
     let mut next_transport_feedback = Instant::now();
     let mut cameras_enabled = false;
@@ -740,6 +812,7 @@ pub(crate) async fn run(
     let mut next_udp_ping = Instant::now();
     let mut udp_ping_sequence = 0;
     let mut udp_failures = UdpFailures::default();
+    let mut path = PathCheck { external: None, until: None, next_probe: Instant::now() };
     let mut discovering = false;
     let mut discovery_deadline = Instant::now();
     let mut next_discovery_probe = Instant::now();
@@ -795,6 +868,7 @@ pub(crate) async fn run(
             }
             resume_attempts += 1;
             resuming = true;
+            path.until = None;
             ready_announced = false;
             waiting_announced = false;
             capture_reset = true;
@@ -910,6 +984,7 @@ pub(crate) async fn run(
                     let deafened = controls.borrow().deafened;
                     for _ in 0..256 {
                         let Ok(length) = socket.try_recv(&mut packet) else { break };
+                        path.arrived(&packet[..length], ssrc, crypto)?;
                         if video_announced
                             && length <= MAX_PACKET
                             && let Some(source) = &video
@@ -937,6 +1012,9 @@ pub(crate) async fn run(
                         let _ = socket.try_send(&discovery_request(ssrc));
                         next_discovery_probe = now + DISCOVERY_RETRY;
                     }
+                }
+                if let Some(socket) = &udp {
+                    path.tick(now, socket, ssrc)?;
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
                     udp_keepalive(socket, &mut udp_failures, &mut udp_ping_sequence)?;
@@ -1000,13 +1078,41 @@ pub(crate) async fn run(
                     for decoder in decoders.values() {
                         receivers.absorb(&decoder.lost);
                     }
+                    let mut hidden = feeds.hidden_users();
+                    hidden.sort_unstable();
+                    if hidden != hidden_before {
+                        for &user in &hidden {
+                            // Its last picture is no reference once the
+                            // server stops sending (none may come to say so).
+                            if let Some(decoder) = decoders.get_mut(&user) {
+                                decoder.reference_source = None;
+                            }
+                        }
+                        // Shown again: only a keyframe restarts it.
+                        for &user in hidden_before.iter().filter(|u| hidden.binary_search(u).is_err()) {
+                            if receivers.sources_of(user).next().is_some() {
+                                receivers.require_keyframe(user);
+                            }
+                        }
+                        hidden_before = hidden.clone();
+                    }
+                    for &user in &hidden {
+                        receivers.forget_keyframe(user);
+                    }
+                    // Hidden or shown again: tell the server now.
+                    let mut hidden_ssrcs: Vec<u32> = hidden.iter().flat_map(|&u| receivers.sources_of(u)).collect();
+                    hidden_ssrcs.sort_unstable();
+                    if hidden_ssrcs != unwanted {
+                        unwanted = hidden_ssrcs;
+                        next_sink_wants = now;
+                    }
                     for media in receivers.take_keyframe_requests(wall) {
                         let (header, body) = crate::video_receive::pli(ssrc, media);
                         udp_failures.send(socket, &crypto.seal_rtcp(&header, &body)?, "Camera keyframe request failed")?;
                     }
                     // The server forwards video only to those who keep asking for it.
                     if now >= next_sink_wants {
-                        json_send(&mut ws, json!({"op":15,"d":{"any":100}})).await?;
+                        send(&mut ws, Message::Text(sink_wants(&unwanted).into())).await?;
                         next_sink_wants = now + Duration::from_secs(5);
                     }
                     if now >= next_receive_report {
@@ -1101,8 +1207,15 @@ pub(crate) async fn run(
                 };
                 local_activity = if (enabled || waiting) && !control.muted && !control.deafened && !stalled {
                     let energy = latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s * s).sum());
-                    // The speaking indicator follows the send gate's sensitivity.
-                    crate::activity::hold_at(energy, local_activity, crate::settings::call_threshold_db())
+                    // The speaking indicator follows the send gate's sensitivity; with the
+                    // automatic one, or a soundboard sound through the mic, whatever the gate
+                    // let through counts.
+                    let threshold = if (crate::settings::automatic_sensitivity() && !crate::settings::push_to_talk_on()) || crate::mic_sound::playing() {
+                        -80
+                    } else {
+                        crate::settings::call_threshold_db()
+                    };
+                    crate::activity::hold_at(energy, local_activity, threshold)
                 } else {
                     0
                 };
@@ -1152,8 +1265,10 @@ pub(crate) async fn run(
                         mixer.clear();
                     }
                     let (frame, remote_audio) = mixer.pop_with_volumes(&control.user_volumes);
-                    // Watched Go Live audio joins the participants' voices.
-                    if let Some(frame) = streams.mix(frame, true, stalled) {
+                    // Watched Go Live audio joins the participants' voices, lower while
+                    // one of them is heard talking ("Stream Attenuation").
+                    let talking = mixer.heard_speaking(&control.user_volumes);
+                    if let Some(frame) = streams.mix(frame, true, stalled, talking) {
                         // A full playback queue drops this frame rather than stalling the clock.
                         let _ = playback.try_send(frame);
                     }
@@ -1163,7 +1278,7 @@ pub(crate) async fn run(
                     }
                 } else {
                     mixer.clear();
-                    streams.mix(None, false, false);
+                    streams.mix(None, false, false, false);
                 }
                 // Activity holds for 200 ms, so per-tick evaluation cannot flicker.
                 current_speakers.clear();
@@ -1198,10 +1313,12 @@ pub(crate) async fn run(
                         continue;
                     };
                     json_send(&mut ws, select_protocol(address, port)).await?;
+                    path.external = Some((address, port));
                     discovering = false;
                     continue;
                 }
                 let Some(crypto) = &encryption else { continue };
+                path.arrived(&packet[..length], ssrc, crypto)?;
                 if video_announced
                     && let Some(source) = &video
                     && let Some(feedback) = crypto.feedback(&packet[..length], video_ssrc)
@@ -1296,6 +1413,8 @@ pub(crate) async fn run(
                                     return Err("Required voice transport encryption is unavailable");
                                 }
                                 let socket = UdpSocket::bind(if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|_| "Could not bind voice UDP socket")?;
+                                // Cameras' keyframes come in bursts too: room for them as for Go Live.
+                                crate::stream::enlarge_buffers(&socket);
                                 socket.connect(SocketAddr::new(address, port)).await.map_err(|_| "Could not connect voice UDP socket")?;
                                 socket.send(&discovery_request(ssrc)).await.map_err(|_| "Voice UDP discovery failed")?;
                                 udp = Some(socket);
@@ -1441,6 +1560,11 @@ pub(crate) async fn run(
                                 speaking_now = false;
                                 silence = 0;
                                 resuming = false;
+                                if let Some(socket) = &udp {
+                                    // What queued up before the drop proves nothing.
+                                    while socket.try_recv(&mut packet).is_ok() {}
+                                    path.start(Instant::now());
+                                }
                             }
                             // Client connect with SSRCs (video-capable clients); only audio is used.
                             12 => {
@@ -1474,7 +1598,7 @@ pub(crate) async fn run(
                                             && decoders.len() < crate::video_receive::MAX_SOURCES
                                             && let Ok((queue, lost)) = crate::video_receive::spawn_decoder(feeds.add(user))
                                         {
-                                            decoders.insert(user, CameraDecoder { queue, lost, reference_source: None });
+                                            decoders.insert(user, CameraDecoder { queue, lost, reference_source: None, feeds: feeds.clone() });
                                         }
                                         receivers.require_keyframe(user);
                                         next_sink_wants = Instant::now();
@@ -1550,6 +1674,14 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use opus2::Decoder;
+
+    #[test]
+    fn hidden_cameras_are_wanted_at_zero_like_web() {
+        assert_eq!(sink_wants(&[]), r#"{"op":15,"d":{"any":100}}"#);
+        let wants: Value = serde_json::from_str(&sink_wants(&[999, 1000])).unwrap();
+        assert_eq!(wants, json!({"op":15,"d":{"999":0,"1000":0,"any":100}}));
+        assert_eq!(sink_wants(&[999, 1000]), r#"{"op":15,"d":{"999":0,"1000":0,"any":100}}"#);
+    }
     fn credentials(server: u64) -> Credentials {
         Credentials {
             user: 1,

@@ -68,6 +68,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install NASM
+        # BoringSSL (crates/discord's connection to Discord) builds its
+        # assembly with it, as in windows.yml.
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -91,9 +98,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake nasm \
+            pkg-config cmake nasm clang libclang-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+            libasound2-dev libdbus-1-dev libxdo-dev \
+            libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libunwind-dev \
+            gstreamer1.0-plugins-base
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -117,9 +126,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake nasm \
+            pkg-config cmake nasm clang libclang-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+            libasound2-dev libdbus-1-dev libxdo-dev \
+            libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libunwind-dev \
+            gstreamer1.0-plugins-base
 
       - uses: dtolnay/rust-toolchain@stable
         with:

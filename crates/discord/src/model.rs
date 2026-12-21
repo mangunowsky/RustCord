@@ -116,8 +116,10 @@ pub mod permissions {
     pub const ADMINISTRATOR: u64 = 1 << 3;
     pub const MANAGE_CHANNELS: u64 = 1 << 4;
     pub const MANAGE_GUILD: u64 = 1 << 5;
+    pub const ADD_REACTIONS: u64 = 1 << 6;
     pub const VIEW_CHANNEL: u64 = 1 << 10;
     pub const SEND_MESSAGES: u64 = 1 << 11;
+    pub const EMBED_LINKS: u64 = 1 << 14;
     pub const ATTACH_FILES: u64 = 1 << 15;
     pub const USE_EXTERNAL_EMOJIS: u64 = 1 << 18;
     pub const MUTE_MEMBERS: u64 = 1 << 22;
@@ -125,6 +127,9 @@ pub mod permissions {
     pub const MOVE_MEMBERS: u64 = 1 << 24;
     pub const CHANGE_NICKNAME: u64 = 1 << 26;
     pub const MANAGE_ROLES: u64 = 1 << 28;
+    pub const MANAGE_GUILD_EXPRESSIONS: u64 = 1 << 30;
+    pub const MANAGE_THREADS: u64 = 1 << 34;
+    pub const USE_EXTERNAL_STICKERS: u64 = 1 << 37;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -153,14 +158,25 @@ pub struct Activity {
     pub sync_id: Option<String>,
     /// Spotify: `spotify:<user id>` party (Listen Along joins it).
     pub party: Option<ActivityParty>,
-    /// Activity flags (256: an embedded activity, played inside a call).
+    /// Activity flags (2: others can ask to join, 16: others can listen or
+    /// watch along, 256: an embedded activity, played inside a call).
     pub flags: u32,
+    /// The platforms the game can be played on (`supported_platforms`), as
+    /// [`platform`] bits: a game invite's card lists them. Read only.
+    #[serde(deserialize_with = "platform_bits", skip_serializing)]
+    pub supported_platforms: u8,
+    /// The session it comes from (an invite to it names it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ActivityParty {
     pub id: Option<String>,
+    /// [in it now, room for], when the game says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Vec<i64>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -203,6 +219,33 @@ fn list_or_text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(d: D) -> Res
     d.deserialize_any(ListOrText(std::marker::PhantomData))
 }
 
+/// The platforms an activity's game is on, one bit each (Discord's
+/// `supported_platforms`: "android", "ios", "ps4"/"ps5", "xbox", "desktop",
+/// "meta_quest"; the others, like "embedded", have no icon and are left out).
+pub mod platform {
+    pub const ANDROID: u8 = 1;
+    pub const IOS: u8 = 2;
+    pub const PLAYSTATION: u8 = 4;
+    pub const XBOX: u8 = 8;
+    pub const DESKTOP: u8 = 16;
+    pub const VR: u8 = 32;
+}
+
+fn platform_bits<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let Value::Array(list) = Value::deserialize(d)? else { return Ok(0) };
+    Ok(list.iter().fold(0, |bits, p| {
+        bits | match p.as_str() {
+            Some("android") => platform::ANDROID,
+            Some("ios") => platform::IOS,
+            Some("ps4" | "ps5") => platform::PLAYSTATION,
+            Some("xbox") => platform::XBOX,
+            Some("desktop") => platform::DESKTOP,
+            Some("meta_quest") => platform::VR,
+            _ => 0,
+        }
+    }))
+}
+
 fn lenient_u64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     Ok(match Value::deserialize(d)? {
         Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
@@ -218,6 +261,9 @@ pub struct ActivityAssets {
     pub large_text: Option<String>,
     pub small_image: Option<String>,
     pub small_text: Option<String>,
+    /// The picture across the top of this game's invites in chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite_cover_image: Option<String>,
 }
 
 impl Activity {
@@ -317,12 +363,15 @@ pub struct GuildProfile {
     pub icon_hash: Option<String>,
     pub member_count: u64,
     pub online_count: u64,
+    #[serde(deserialize_with = "null_default")]
     pub description: String,
     pub brand_color_primary: Option<String>,
     pub tag: Option<String>,
     pub badge_hash: Option<String>,
     pub custom_banner_hash: Option<String>,
     pub traits: Vec<GuildTrait>,
+    /// The games the server plays (Server Profile → Games, at most 20).
+    pub game_application_ids: Vec<Id>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -355,11 +404,12 @@ impl GuildProfile {
     }
 }
 
-/// One result from Discord's GIF picker (Tenor behind Discord's API).
+/// One result from Discord's GIF picker (Klipy behind Discord's API, Tenor
+/// before).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Gif {
-    /// Tenor page link: what gets sent, Discord embeds it.
+    /// The GIF's page link (klipy.com): what gets sent, Discord embeds it.
     pub url: String,
     /// The animated GIF.
     pub src: String,
@@ -460,9 +510,11 @@ pub struct Nameplate {
     pub asset: String,
     pub palette: Option<String>,
     pub label: Option<String>,
+    /// The shop item it is.
+    pub sku_id: Option<Id>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct DisplayNameStyle {
     pub font_id: u32,
@@ -534,6 +586,18 @@ pub struct ProfileMeta {
     pub accent_color: Option<u32>,
     pub theme_colors: Option<Vec<u32>>,
     pub profile_effect: Option<ProfileEffectRef>,
+    /// The collectibles the profile wears (its effect and frame).
+    pub collectibles: Option<Vec<ProfileCollectible>>,
+}
+
+/// One of a profile's collectibles: the shop item and its kind (1 an effect,
+/// 3 a frame).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ProfileCollectible {
+    pub sku_id: Id,
+    #[serde(rename = "type")]
+    pub kind: u32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -552,6 +616,24 @@ pub struct ProfileMember {
     pub joined_at: Option<String>,
     /// The display name style they set for this server (replaces their own there).
     pub display_name_styles: Option<DisplayNameStyle>,
+    /// Their picture and decoration for this server.
+    pub avatar: Option<String>,
+    pub avatar_decoration_data: Option<AvatarDecoration>,
+}
+
+impl ProfileMember {
+    /// This member with a member update's fields (GUILD_MEMBER_UPDATE): the
+    /// ones it carries replace these, an explicit `null` or `[]` included;
+    /// the ones it leaves out stay.
+    pub fn updated(&self, update: &Value) -> Self {
+        let Ok(Value::Object(mut fields)) = serde_json::to_value(self) else { return self.clone() };
+        for (key, value) in update.as_object().into_iter().flatten() {
+            if let Some(field) = fields.get_mut(key) {
+                *field = value.clone();
+            }
+        }
+        Self::deserialize(Value::Object(fields)).unwrap_or_else(|_| self.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -821,6 +903,10 @@ pub struct Role {
     pub id: Id,
     pub name: String,
     pub color: u32,
+    /// Enhanced Role Styles: a gradient or holographic colour (Discord
+    /// sends `color` too, the same as its first colour).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<RoleColors>,
     pub position: i32,
     pub permissions: String,
     pub icon: Option<String>,
@@ -834,6 +920,30 @@ pub struct Role {
     /// What kind of managed role it is (`tags`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<RoleTags>,
+}
+
+/// A role's `colors`: a solid colour (only `primary_color`), a gradient (with
+/// `secondary_color`) or Discord's holographic style (with `tertiary_color`
+/// as well, always the same three colours).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RoleColors {
+    #[serde(deserialize_with = "null_default")]
+    pub primary_color: u32,
+    pub secondary_color: Option<u32>,
+    pub tertiary_color: Option<u32>,
+}
+
+impl RoleColors {
+    /// Just one colour (Discord's "Solid").
+    pub const fn solid(color: u32) -> Self {
+        Self { primary_color: color, secondary_color: None, tertiary_color: None }
+    }
+
+    /// A gradient or holographic style: more than one colour.
+    pub fn is_gradient(&self) -> bool {
+        self.secondary_color.is_some()
+    }
 }
 
 /// A role's `tags`: only whether it's the server's booster role, which Discord
@@ -870,11 +980,30 @@ impl Role {
         self.permissions.parse().unwrap_or(0)
     }
 
-    pub fn icon_url(&self) -> Option<String> {
-        self.icon
-            .as_ref()
-            .map(|h| format!("https://cdn.discordapp.com/role-icons/{}/{}.png?size=40", self.id, h))
+    /// The colour its name shows in: `color`, else the first of `colors`
+    /// (Discord sends both, the same; a role with only `colors` still counts).
+    pub fn shown_color(&self) -> u32 {
+        if self.color != 0 {
+            self.color
+        } else {
+            self.colors.map_or(0, |c| c.primary_color)
+        }
     }
+
+    /// Its gradient or holographic colours, if it has them (whether names
+    /// show them depends on the server: see Enhanced Role Styles).
+    pub fn gradient(&self) -> Option<RoleColors> {
+        self.colors.filter(RoleColors::is_gradient)
+    }
+
+    pub fn icon_url(&self) -> Option<String> {
+        self.icon.as_deref().map(|h| role_icon_url(self.id, h))
+    }
+}
+
+/// CDN URL of role `role`'s icon image `hash`.
+pub fn role_icon_url(role: Id, hash: &str) -> String {
+    format!("https://cdn.discordapp.com/role-icons/{role}/{hash}.png?size=40")
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -951,6 +1080,9 @@ pub struct Guild {
     pub unavailable: bool,
     /// Banner hash (shown at the top of the channel list).
     pub banner: Option<String>,
+    /// Invite splash hash (behind onboarding and its blocked page).
+    pub splash: Option<String>,
+    pub preferred_locale: Option<String>,
     /// Boost level 0-3.
     pub premium_tier: Option<u8>,
     pub premium_subscription_count: Option<u32>,
@@ -965,6 +1097,14 @@ pub struct Guild {
     /// Everyone in the server (`member_count` on READY and GUILD_CREATE
     /// guilds); None until Discord says.
     pub member_count: Option<u64>,
+    /// What members need before they can talk (0 none, 1 a verified email,
+    /// 2 also an account over 5 minutes old, 3 also a member for over 10
+    /// minutes, 4 a verified phone).
+    pub verification_level: u8,
+    /// The role members need before they can talk, if the server set one.
+    pub verification_role_id: Option<Id>,
+    /// Server Guide links to this channel from "Read the rules".
+    pub rules_channel_id: Option<Id>,
 }
 
 /// A server's own tag: the letters and the badge image hash.
@@ -979,8 +1119,14 @@ impl Guild {
     /// Take the banner / boost fields from a guild object, READY's
     /// `properties` or GUILD_UPDATE (only the keys that are present).
     pub fn apply_extras(&mut self, v: &Value) {
+        if let Some(locale) = v["preferred_locale"].as_str() {
+            self.preferred_locale = Some(locale.to_string());
+        }
         if v.get("banner").is_some() {
             self.banner = v["banner"].as_str().map(String::from);
+        }
+        if v.get("splash").is_some() {
+            self.splash = v["splash"].as_str().map(String::from);
         }
         if let Some(n) = v["premium_tier"].as_u64() {
             self.premium_tier = Some(n as u8);
@@ -1000,6 +1146,20 @@ impl Guild {
         if v.get("profile").is_some() {
             self.profile = Option::<GuildTag>::deserialize(&v["profile"]).ok().flatten();
         }
+        if let Some(n) = v["verification_level"].as_u64() {
+            self.verification_level = n.min(4) as u8;
+        }
+        if v.get("rules_channel_id").is_some() {
+            self.rules_channel_id = Id::from_value(&v["rules_channel_id"]);
+        }
+        if v.get("verification_role_id").is_some() {
+            self.verification_role_id = Id::from_value(&v["verification_role_id"]);
+        }
+    }
+
+    /// Whether `features` lists `name` (COMMUNITY, MEMBER_VERIFICATION_GATE_ENABLED…).
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.as_ref().is_some_and(|f| f.iter().any(|f| f == name))
     }
 
     /// (letters, badge image URL) of the tag members can wear: Discord
@@ -1081,6 +1241,9 @@ pub struct Channel {
     /// Voice channels: how many people may be in it at once (0 = no limit).
     #[serde(deserialize_with = "null_default")]
     pub user_limit: u32,
+    /// Voice channels: the Region Override (`None`: Discord picks, "Automatic").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtc_region: Option<String>,
     pub position: i32,
     pub parent_id: Option<Id>,
     pub recipients: Vec<User>,
@@ -1155,9 +1318,12 @@ impl Channel {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ThreadMetadata {
+    pub auto_archive_duration: Option<u32>,
     pub archived: bool,
     pub locked: bool,
     pub create_timestamp: Option<String>,
+    /// Private threads: whether members who aren't moderators may add people.
+    pub invitable: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1197,6 +1363,16 @@ pub struct Attachment {
     /// The picture's description (alt text), when its sender wrote one.
     #[serde(default)]
     pub description: Option<String>,
+    /// A voice message's length.
+    pub duration_secs: Option<f32>,
+    /// A voice message's loudness over time: up to 256 bytes, base64.
+    pub waveform: Option<String>,
+    /// Discord's attachment flags (8 spoiler, 16 explicit, 32 animated, 64 gore…).
+    #[serde(deserialize_with = "null_default")]
+    pub flags: u64,
+    /// The version of Discord's sensitive-media scan that looked at it: none
+    /// yet, or -1 once RustCord stopped waiting for one (as Discord web does).
+    pub content_scan_version: Option<i64>,
 }
 
 impl Attachment {
@@ -1222,6 +1398,9 @@ pub struct EmbedMedia {
     pub height: Option<u32>,
     /// Discord's tiny blurred preview (a base64 ThumbHash).
     pub placeholder: Option<String>,
+    /// Discord's embed media flags (32: an animated picture).
+    #[serde(deserialize_with = "null_default")]
+    pub flags: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1284,6 +1463,9 @@ pub struct Component {
     pub min_values: Option<u32>,
     pub max_values: Option<u32>,
     pub component: Option<Box<Component>>,
+    /// Channel menus: the kinds of channel they offer (empty: any).
+    #[serde(deserialize_with = "null_default")]
+    pub channel_types: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1304,6 +1486,17 @@ pub struct UnfurledMedia {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub content_type: Option<String>,
+    /// What Discord's sensitive-media scan found (flags 1 explicit, 2 gore).
+    pub content_scan_metadata: Option<ScanMetadata>,
+}
+
+/// A component media item's scan result.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ScanMetadata {
+    pub version: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub flags: u64,
 }
 
 impl UnfurledMedia {
@@ -1346,6 +1539,11 @@ pub struct Embed {
     pub footer: Option<EmbedFooter>,
     /// ISO-8601, shown after the footer text.
     pub timestamp: Option<String>,
+    /// Discord's embed flags (16 explicit, 64 gore…) and the scan version
+    /// behind them, as on attachments.
+    #[serde(deserialize_with = "null_default")]
+    pub flags: u64,
+    pub content_scan_version: Option<i64>,
 }
 
 impl Embed {
@@ -1409,8 +1607,26 @@ impl ReactionEmoji {
 #[serde(default)]
 pub struct Reaction {
     pub count: u32,
+    pub count_details: ReactionCounts,
     pub me: bool,
+    pub me_burst: bool,
     pub emoji: ReactionEmoji,
+    /// A Super Reaction's colours (hex), from the emoji, for its chip.
+    pub burst_colors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReactionCounts {
+    pub normal: u32,
+    pub burst: u32,
+}
+
+impl Reaction {
+    /// Older cached messages have only the combined count.
+    pub fn normal_count(&self) -> u32 {
+        self.count.saturating_sub(self.count_details.burst)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1446,6 +1662,8 @@ pub struct LocalMeta {
     /// Optimistically inserted, waiting for the gateway echo.
     pub pending: bool,
     pub failed: bool,
+    /// Original send, including any uploads, until a gateway echo replaces the row.
+    pub outgoing: Option<std::sync::Arc<OutgoingMessage>>,
     /// Number of files being uploaded with this (pending) message.
     pub uploading: usize,
 }
@@ -1468,6 +1686,8 @@ pub struct Message {
     pub author: User,
     pub member: Option<PartialMember>,
     pub content: String,
+    /// Sent with /tts: read aloud to everyone viewing the channel.
+    pub tts: bool,
     /// A DM call's system message (type 3): who took part, and when it ended.
     pub call: Option<MessageCall>,
     pub timestamp: String,
@@ -1477,6 +1697,9 @@ pub struct Message {
     pub mentions: Vec<User>,
     pub mention_roles: Vec<Id>,
     pub mention_everyone: bool,
+    /// The games its `<@$id>` mentions name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mention_games: Vec<GameMention>,
     pub referenced_message: Option<Box<Message>>,
     #[serde(rename = "type")]
     pub kind: u8,
@@ -1496,11 +1719,53 @@ pub struct Message {
     /// "used /command" header on slash-command replies.
     pub interaction_metadata: Option<InteractionMetadata>,
     pub poll: Option<Poll>,
+    /// An invite to someone's game or Spotify ("Listen Along"). (Boxed, as
+    /// most messages have none: a pointer's room in each one.)
+    pub activity: Option<Box<MessageActivity>>,
+    /// The game such an invite is for.
+    pub application: Option<Box<AppInfo>>,
     /// The thread started from this message (flag 32): the store keeps it
     /// with the other channels (same id as the message).
     pub thread: Option<Box<Channel>>,
     #[serde(skip)]
     pub meta: LocalMeta,
+}
+
+/// A game a message mentions (`<@$id>`): its name and icon.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GameMention {
+    pub id: Id,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+impl GameMention {
+    /// Discord's game icon, at `size` px.
+    pub fn icon_url(&self, size: u32) -> Option<String> {
+        self.icon.as_ref().map(|h| format!("https://cdn.discordapp.com/app-icons/{}/{h}.png?size={size}&keep_aspect_ratio=false", self.id))
+    }
+}
+
+/// What a message invites to: 1 join a game, 3 listen along on Spotify,
+/// 5 ask to join a game (and the party it's for: `spotify:<user id>` for
+/// Spotify).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MessageActivity {
+    #[serde(rename = "type")]
+    pub kind: u8,
+    pub party_id: Option<String>,
+    /// The game's name and icon (an app asset) for this invite only.
+    pub name_override: Option<String>,
+    pub icon_override: Option<String>,
+}
+
+pub mod message_activity {
+    pub const JOIN: u8 = 1;
+    pub const LISTEN: u8 = 3;
+    pub const WATCH: u8 = 4;
+    pub const JOIN_REQUEST: u8 = 5;
 }
 
 /// A poll on a message: question, answers, and the vote counts so far.
@@ -1643,6 +1908,11 @@ impl Message {
             .unwrap_or_else(|| self.author.display_name())
     }
 
+    /// Discord's IS_VOICE_MESSAGE flag: one audio attachment with a waveform, and no text.
+    pub fn is_voice_message(&self) -> bool {
+        self.flags & (1 << 13) != 0
+    }
+
     pub fn nonce_string(&self) -> Option<String> {
         match self.nonce.as_ref()? {
             Value::String(s) => Some(s.clone()),
@@ -1653,6 +1923,11 @@ impl Message {
 
     /// Apply a (possibly partial) MESSAGE_UPDATE payload.
     pub fn apply_partial(&mut self, v: &Value) {
+        if let Some(poll) = v.get("poll") {
+            if let Ok(poll) = Option::<Poll>::deserialize(poll) {
+                self.poll = poll;
+            }
+        }
         if let Some(c) = v.get("content").and_then(Value::as_str) {
             self.content = c.to_string();
         }
@@ -1688,15 +1963,26 @@ impl Message {
     }
 }
 
+/// In Discord web's key order: a reply's `{guild_id, channel_id,
+/// message_id}`, a forward's with `type` and `forward_only` after them.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MessageReference {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<Id>,
+    pub channel_id: Id,
+    pub message_id: Id,
     /// 0 = reply, 1 = forward.
     #[serde(rename = "type", skip_serializing_if = "is_zero_u8")]
     pub kind: u8,
-    pub message_id: Id,
-    pub channel_id: Id,
+    /// A forward of only some of the message (the media viewer's Forward:
+    /// one picture).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub guild_id: Option<Id>,
+    pub forward_only: Option<ForwardOnly>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ForwardOnly {
+    pub attachment_ids: Vec<Id>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -1707,6 +1993,7 @@ fn is_zero_u8(v: &u8) -> bool {
 #[derive(Clone, Debug)]
 pub struct Upload {
     pub filename: String,
+    pub description: Option<String>,
     pub data: UploadData,
 }
 
@@ -1716,6 +2003,30 @@ pub struct Upload {
 pub enum UploadData {
     Memory(std::sync::Arc<[u8]>),
     Disk(std::path::PathBuf),
+    /// A file RustCord made for the upload (a compressed copy), deleted once
+    /// the message box and any retry of the message let go of it.
+    Temporary(std::sync::Arc<TempFile>),
+}
+
+/// A file that is deleted when this is dropped.
+#[derive(Debug)]
+pub struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    /// Takes charge of the file at `path`: it goes when this does.
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self(path)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl Upload {
@@ -1724,6 +2035,7 @@ impl Upload {
         match &self.data {
             UploadData::Memory(b) => Ok(b.clone()),
             UploadData::Disk(p) => std::fs::read(p).map(Into::into),
+            UploadData::Temporary(f) => std::fs::read(f.path()).map(Into::into),
         }
     }
 }
@@ -1753,6 +2065,23 @@ pub struct OutgoingMessage {
     /// The answer to a captcha Discord demanded for this message, solved by the person.
     #[serde(skip)]
     pub captcha: Option<CaptchaAnswer>,
+    /// An invite to your game or Spotify: `{type, session_id, party_id}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<Id>,
+    /// Set on a voice message: the length and waveform Discord shows for its one audio
+    /// file, sent with that file's `attachments` entry.
+    #[serde(skip)]
+    pub voice: Option<VoiceMessageMeta>,
+}
+
+/// What a voice message says about its recording, besides the file itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoiceMessageMeta {
+    pub duration_secs: f64,
+    /// Base64 of up to 256 loudness bytes, 0 (silent) to 255.
+    pub waveform: String,
 }
 
 /// A solved captcha, sent back with the request that Discord challenged.
@@ -1767,6 +2096,21 @@ pub struct CaptchaAnswer {
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    #[test]
+    fn a_member_update_keeps_what_it_leaves_out() {
+        let m = ProfileMember { nick: Some("Nick".into()), roles: vec![Id(1)], joined_at: Some("2020".into()), avatar: Some("abc".into()), ..Default::default() };
+        let u = m.updated(&serde_json::json!({ "guild_id": "9", "user": { "id": "5" }, "roles": ["2", "3"], "nick": null }));
+        assert_eq!(u.roles, vec![Id(2), Id(3)]);
+        assert_eq!(u.nick, None, "an explicit null clears");
+        assert_eq!((u.joined_at.as_deref(), u.avatar.as_deref()), (Some("2020"), Some("abc")), "left out: kept");
+        assert!(m.updated(&serde_json::json!({ "roles": [] })).roles.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1788,8 +2132,65 @@ mod poll_tests {
 }
 
 #[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn role_styles_come_with_their_colours() {
+        let gradient: Role = serde_json::from_value(serde_json::json!({
+            "id": "1", "color": 10382335,
+            "colors": { "primary_color": 10382335, "secondary_color": 10469887, "tertiary_color": null }
+        }))
+        .unwrap();
+        assert_eq!(gradient.color, 0x9e6bff);
+        assert_eq!(gradient.gradient(), Some(RoleColors { primary_color: 0x9e6bff, secondary_color: Some(0x9fc1ff), tertiary_color: None }));
+        let holographic: Role = serde_json::from_value(serde_json::json!({
+            "id": "2", "color": 11127295,
+            "colors": { "primary_color": 11127295, "secondary_color": 16759788, "tertiary_color": 16761760 }
+        }))
+        .unwrap();
+        assert_eq!(holographic.gradient().and_then(|c| c.tertiary_color), Some(0xffc3a0));
+        // A solid colour in `colors` is no gradient.
+        let solid: Role = serde_json::from_value(serde_json::json!({
+            "id": "3", "color": 3447003, "colors": { "primary_color": 3447003, "secondary_color": null, "tertiary_color": null }
+        }))
+        .unwrap();
+        assert_eq!(solid.colors, Some(RoleColors::solid(0x3498db)));
+        assert_eq!(solid.gradient(), None);
+    }
+
+    #[test]
+    fn roles_without_colors_still_load() {
+        // Older caches and fixtures have only `color`; a null primary reads as 0.
+        let old: Role = serde_json::from_value(serde_json::json!({ "id": "4", "color": 5, "colors": null })).unwrap();
+        assert_eq!((old.color, old.colors), (5, None));
+        let odd: Role = serde_json::from_value(serde_json::json!({ "id": "5", "colors": { "primary_color": null } })).unwrap();
+        assert_eq!(odd.colors, Some(RoleColors::solid(0)));
+        // Saved without `colors` when it has none, and read back the same.
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved.get("colors").is_none());
+        let g = serde_json::json!({ "id": "6", "colors": { "primary_color": 1, "secondary_color": 2 } });
+        let back: Role = serde_json::from_value(serde_json::to_value(serde_json::from_value::<Role>(g).unwrap()).unwrap()).unwrap();
+        assert_eq!(back.gradient(), Some(RoleColors { primary_color: 1, secondary_color: Some(2), tertiary_color: None }));
+    }
+}
+
+#[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn a_voice_message_carries_its_length_and_waveform() {
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "flags": 8192,
+            "attachments": [{ "id": "1", "filename": "voice-message.ogg", "content_type": "audio/ogg", "duration_secs": 4.5, "waveform": "AP8=" }]
+        }))
+        .unwrap();
+        assert!(m.is_voice_message());
+        assert_eq!(m.attachments[0].duration_secs, Some(4.5));
+        assert_eq!(m.attachments[0].waveform.as_deref(), Some("AP8="));
+        assert!(!Message::default().is_voice_message());
+    }
 
     #[test]
     fn activity_pictures_only_come_through_known_places() {
