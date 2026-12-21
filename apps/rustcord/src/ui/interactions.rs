@@ -5,14 +5,13 @@
 
 use crate::app::RustCord;
 use crate::backend::Command;
-use crate::style::{icon, icon_font, medium, Theme};
+use crate::style::{bold_font, icon, icon_font, medium, Theme};
 use discord::model::{Component, Id, SelectOption, Upload, UploadData};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Key, Margin, Order, Rect, RichText, Sense, Stroke, Ui};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const BRAND: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
 /// A click that got no answer at all (connection trouble) gives up after this.
 const GIVE_UP: Duration = Duration::from_secs(15);
 
@@ -81,8 +80,11 @@ impl FileField {
             return;
         }
         if self.files.len() + paths.len() > self.max {
-            let n = if self.max == 1 { "1 file".to_string() } else { format!("{} files", self.max) };
-            self.error = Some(format!("Too many uploads! You can upload up to {n}."));
+            self.error = Some(if self.max == 1 {
+                crate::i18n::tr("Too many uploads! You can upload up to 1 file.").into()
+            } else {
+                crate::i18n::trf("Too many uploads! You can upload up to {n} files.", &[("n", &self.max)])
+            });
             return;
         }
         let allowed = |p: &PathBuf| {
@@ -90,7 +92,7 @@ impl FileField {
             self.exts.is_empty() || self.exts.iter().any(|e| name.ends_with(&format!(".{e}")))
         };
         if !paths.iter().all(allowed) {
-            self.error = Some(format!("Invalid file type. File must be {}.", self.types.as_deref().unwrap_or_default()));
+            self.error = Some(crate::i18n::trf("Invalid file type. File must be {types}.", &[("types", &self.types.as_deref().unwrap_or_default())]));
             return;
         }
         self.error = None;
@@ -100,15 +102,16 @@ impl FileField {
     /// Discord's line under "Drop files here" (web module 257249 `fw`).
     fn subtitle(&self) -> String {
         let (min, max, size) = (self.min, self.max, &self.max_size);
+        let trf = crate::i18n::trf;
         match &self.types {
-            Some(types) if min <= 1 && max == 1 => format!("Upload 1 {types} file under {size}."),
-            Some(types) if min <= 1 => format!("Upload up to {max} {types} files under {size}."),
-            Some(types) if min == max => format!("Upload {min} {types} files under {size}."),
-            Some(types) => format!("Upload {min}\u{2013}{max} {types} files under {size}."),
-            None if min > 1 && min == max => format!("Upload {min} files under {size}."),
-            None if min > 1 => format!("Upload {min}\u{2013}{max} files under {size}."),
-            None if max == 1 => format!("Upload a file under {size}."),
-            None => format!("Upload up to {max} files under {size}."),
+            Some(types) if min <= 1 && max == 1 => trf("Upload 1 {types} file under {size}.", &[("types", types), ("size", size)]),
+            Some(types) if min <= 1 => trf("Upload up to {max} {types} files under {size}.", &[("max", &max), ("types", types), ("size", size)]),
+            Some(types) if min == max => trf("Upload {min} {types} files under {size}.", &[("min", &min), ("types", types), ("size", size)]),
+            Some(types) => trf("Upload {min}\u{2013}{max} {types} files under {size}.", &[("min", &min), ("max", &max), ("types", types), ("size", size)]),
+            None if min > 1 && min == max => trf("Upload {min} files under {size}.", &[("min", &min), ("size", size)]),
+            None if min > 1 => trf("Upload {min}\u{2013}{max} files under {size}.", &[("min", &min), ("max", &max), ("size", size)]),
+            None if max == 1 => trf("Upload a file under {size}.", &[("size", size)]),
+            None => trf("Upload up to {max} files under {size}.", &[("max", &max), ("size", size)]),
         }
     }
 }
@@ -144,7 +147,7 @@ fn file_types(raw: &Value) -> (Vec<String>, Option<String>) {
 }
 
 /// Discord's 24 px FileUpIcon and CircleCheckIcon, white for tinting.
-const FILE_UP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#fff" d="M13.82 21.7c.17.05.14.3-.04.3H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h7.5c.28 0 .5.22.5.5V5a5 5 0 0 0 5 5h2.5c.28 0 .5.22.5.5v2.3a.4.4 0 0 1-.68.27l-.2-.2a3 3 0 0 0-4.24 0l-4 4a3 3 0 0 0 0 4.25c.3.3.6.46.94.58Z"/><path fill="#fff" d="M21.66 8c.03 0 .05-.03.04-.06a3 3 0 0 0-.58-.82l-4.24-4.24a3 3 0 0 0-.82-.58.04.04 0 0 0-.06.04V5a3 3 0 0 0 3 3h2.66ZM18.3 14.3a1 1 0 0 1 1.4 0l4 4a1 1 0 0 1-1.4 1.4L20 17.42V23a1 1 0 1 1-2 0v-5.59l-2.3 2.3a1 1 0 0 1-1.4-1.42l4-4Z"/></svg>"##;
+pub(super) const FILE_UP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#fff" d="M13.82 21.7c.17.05.14.3-.04.3H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h7.5c.28 0 .5.22.5.5V5a5 5 0 0 0 5 5h2.5c.28 0 .5.22.5.5v2.3a.4.4 0 0 1-.68.27l-.2-.2a3 3 0 0 0-4.24 0l-4 4a3 3 0 0 0 0 4.25c.3.3.6.46.94.58Z"/><path fill="#fff" d="M21.66 8c.03 0 .05-.03.04-.06a3 3 0 0 0-.58-.82l-4.24-4.24a3 3 0 0 0-.82-.58.04.04 0 0 0-.06.04V5a3 3 0 0 0 3 3h2.66ZM18.3 14.3a1 1 0 0 1 1.4 0l4 4a1 1 0 0 1-1.4 1.4L20 17.42V23a1 1 0 1 1-2 0v-5.59l-2.3 2.3a1 1 0 0 1-1.4-1.42l4-4Z"/></svg>"##;
 const CIRCLE_CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#fff" d="M12 23a11 11 0 1 0 0-22 11 11 0 0 0 0 22Zm5.7-13.3a1 1 0 0 0-1.4-1.4L10 14.58l-2.3-2.3a1 1 0 0 0-1.4 1.42l3 3a1 1 0 0 0 1.4 0l7-7Z"/></svg>"##;
 
 /// A form an app opened (`INTERACTION_MODAL_CREATE`).
@@ -169,10 +172,6 @@ pub struct BotModal {
 fn new_nonce() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     Id::from_timestamp_ms(now).0.to_string()
-}
-
-fn strong(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()))
 }
 
 /// Discord's three pulsing dots (a button or form waiting for its app).
@@ -214,15 +213,16 @@ impl RustCord {
     /// interaction of type 3, like the official client sends.
     pub(super) fn start_interaction(&mut self, channel: Id, msg: Id, component_type: u8, custom_id: String, values: Option<Vec<String>>) {
         self.open_select = None;
-        // One at a time, as in Discord (the controls are off meanwhile).
-        if self.interaction.is_some() {
+        // One at a time, as in Discord (the controls are off meanwhile), and
+        // none in a server you only preview (they're off there too).
+        if self.interaction.is_some() || self.store.lurking_in(channel) {
             return;
         }
         let Some(m) = self.store.message(channel, msg) else { return };
         let (application, flags) = (m.application_id.unwrap_or(m.author.id), m.flags);
         let nonce = new_nonce();
         let Some(mut body) = self.interaction_base(channel, application, &nonce) else {
-            self.toast("Not connected yet, try again in a moment.", true);
+            self.toast(crate::i18n::tr("Not connected yet, try again in a moment."), true);
             return;
         };
         let mut data = json!({ "component_type": component_type, "custom_id": custom_id });
@@ -255,7 +255,7 @@ impl RustCord {
                 self.bot_modal = None;
             } else if let Some(m) = &mut self.bot_modal {
                 m.submitting = None;
-                m.error = Some("Something went wrong. Try again.".into());
+                m.error = Some(crate::i18n::tr("Something went wrong. Try again.").into());
             }
             ours = true;
         }
@@ -295,7 +295,7 @@ impl RustCord {
                             id: id_of(&v["component"]),
                             label,
                             description,
-                            placeholder: child.placeholder.clone().unwrap_or_else(|| "Make a selection".into()),
+                            placeholder: child.placeholder.clone().unwrap_or_else(|| crate::i18n::tr("Make a selection").into()),
                             options: child.options.clone(),
                             min: child.min_values.unwrap_or(1) as usize,
                             max: child.max_values.unwrap_or(1).max(1) as usize,
@@ -315,9 +315,9 @@ impl RustCord {
         self.bot_modal = Some(BotModal {
             id: d["id"].as_str().unwrap_or_default().to_string(),
             custom_id: d["custom_id"].as_str().unwrap_or_default().to_string(),
-            title: d["title"].as_str().unwrap_or("Form").to_string(),
+            title: d["title"].as_str().unwrap_or(crate::i18n::tr("Form")).to_string(),
             application,
-            app_name: app["name"].as_str().unwrap_or("this app").to_string(),
+            app_name: app["name"].as_str().unwrap_or(crate::i18n::tr("this app")).to_string(),
             app_icon,
             channel,
             fields,
@@ -349,11 +349,7 @@ impl RustCord {
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut submit = false;
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("bot_modal_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            let (_, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(178));
-            close |= r.clicked();
-        });
+        close |= crate::style::backdrop(ctx, "bot_modal_dim", Order::Foreground, 178).clicked();
         egui::Area::new(egui::Id::new("bot_modal")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
             Frame::none()
@@ -374,7 +370,7 @@ impl RustCord {
                         x += 36.0;
                     }
                     let p = ui.painter_at(Rect::from_min_max(pos2(x, head.top()), pos2(head.right() - 44.0, head.bottom())));
-                    super::paint_text_emoji(ui, &p, pos2(x, head.center().y), &modal.title, strong(24.0), t.header_primary);
+                    super::paint_text_emoji(ui, &p, pos2(x, head.center().y), &modal.title, bold_font(24.0), t.header_primary);
                     let xr = Rect::from_center_size(pos2(head.right() - 4.0, head.top() + 4.0), vec2(40.0, 40.0));
                     let xb = ui.interact(xr, egui::Id::new("bot_modal_close"), Sense::click());
                     if xb.hovered() {
@@ -384,7 +380,7 @@ impl RustCord {
                     close |= xb.on_hover_cursor(CursorIcon::PointingHand).clicked();
                     ui.add_space(24.0);
 
-                    egui::ScrollArea::vertical().max_height((screen.height() - 280.0).max(160.0)).show(ui, |ui| {
+                    crate::ui::scroll::vertical().max_height((screen.height() - 280.0).max(160.0)).show(ui, |ui| {
                         ui.set_width(w);
                         warning(ui, &t, &modal.app_name);
                         let mut focus = std::mem::take(&mut modal.focus);
@@ -406,16 +402,16 @@ impl RustCord {
                         let bw = (w - 8.0) / 2.0;
                         let (r, b) = ui.allocate_exact_size(vec2(bw, 40.0), Sense::click());
                         ui.painter().rect(r, 8.0, crate::style::rgba(151, 151, 159, if b.hovered() { 51 } else { 31 }), Stroke::new(1.0_f32, crate::style::overlay(0.04)));
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Cancel", medium(16.0), Color32::from_rgb(251, 251, 251));
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("Cancel"), medium(16.0), Color32::from_rgb(251, 251, 251));
                         close |= b.on_hover_cursor(CursorIcon::PointingHand).clicked();
                         let on = ready && !busy;
                         let (r, b) = ui.allocate_exact_size(vec2(bw, 40.0), if on { Sense::click() } else { Sense::hover() });
-                        let fill = if b.hovered() && on { Color32::from_rgb(0x47, 0x52, 0xc4) } else { BRAND };
+                        let fill = if b.hovered() && on { t.accent_hover() } else { t.accent };
                         ui.painter().rect(r, 8.0, fill.gamma_multiply(if on || busy { 1.0 } else { 0.5 }), Stroke::new(1.0_f32, crate::style::rgba(255, 255, 255, 20)));
                         if busy {
                             loading_dots(ui, r.center(), Color32::WHITE);
                         } else {
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Submit", medium(16.0), Color32::WHITE.gamma_multiply(if on { 1.0 } else { 0.6 }));
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr("Submit"), medium(16.0), Color32::WHITE.gamma_multiply(if on { 1.0 } else { 0.6 }));
                         }
                         submit |= b.on_hover_cursor(if on { CursorIcon::PointingHand } else { CursorIcon::NotAllowed }).clicked();
                         submit &= on;
@@ -434,7 +430,7 @@ impl RustCord {
     fn submit_bot_modal(&mut self, modal: &mut BotModal) {
         let nonce = new_nonce();
         let Some(mut body) = self.interaction_base(modal.channel, modal.application, &nonce) else {
-            modal.error = Some("Not connected yet, try again in a moment.".into());
+            modal.error = Some(crate::i18n::tr("Not connected yet, try again in a moment.").into());
             return;
         };
         let with_id = |mut v: Value, id: &Option<u64>| {
@@ -463,6 +459,7 @@ impl RustCord {
                 Field::Files(f) => {
                     let first = uploads.len();
                     uploads.extend(f.files.iter().map(|p| Upload {
+                        description: None,
                         filename: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
                         data: UploadData::Disk(p.clone()),
                     }));
@@ -506,25 +503,10 @@ impl RustCord {
     }
 
     /// Discord's size cap for a form's files (web module 453771 `o2`, and
-    /// 20 MB at least): the larger of your Nitro's and the server's boost
-    /// limit.
+    /// 20 MB at least): the same limit as a message's files.
     fn form_file_cap(&self, channel: Id) -> String {
         const MB: u64 = 1024 * 1024;
-        let mine = match self.store.me.as_ref().and_then(|u| u.premium_type) {
-            Some(2) => 500 * MB,
-            Some(1 | 3) => 50 * MB,
-            _ => 10 * MB,
-        };
-        let features = self.store.channels.get(&channel).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g)).and_then(|g| g.guild.features.as_ref());
-        let has = |f: &str| features.is_some_and(|l| l.iter().any(|x| x == f));
-        let server = if has("MAX_FILE_SIZE_100_MB") {
-            100 * MB
-        } else if has("MAX_FILE_SIZE_50_MB") {
-            50 * MB
-        } else {
-            10 * MB
-        };
-        let mb = mine.max(server).max(20 * MB).div_ceil(MB);
+        let mb = self.upload_limit(channel).max(20 * MB).div_ceil(MB);
         if mb < 1024 {
             format!("{mb} MB")
         } else {
@@ -583,6 +565,23 @@ fn field_ready(f: &Field) -> bool {
 
 /// Discord's notice at the top of every app form.
 fn warning(ui: &mut Ui, t: &Theme, app: &str) {
+    notice(ui, |ui| {
+        let text = |s: &str| RichText::new(s).size(14.0).line_height(Some(18.0)).color(t.header_primary);
+        ui.label(text(crate::i18n::tr("This form will be submitted to ")));
+        ui.label(text(app).family(egui::FontFamily::Name(crate::style::BOLD.into())));
+        ui.label(text(crate::i18n::tr(". Do not share passwords or other sensitive information.")));
+    });
+}
+
+/// Discord's yellow warning notice around one line of text.
+pub(super) fn warning_notice(ui: &mut Ui, t: &Theme, text: &str) {
+    notice(ui, |ui| {
+        ui.label(RichText::new(text).size(14.0).line_height(Some(18.0)).color(t.header_primary));
+    });
+}
+
+/// Discord's yellow notice (its warning triangle, then `body`, wrapped).
+fn notice(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::none()
         .fill(crate::style::rgba(240, 178, 50, 20))
         .stroke(Stroke::new(1.0_f32, crate::style::rgba(240, 178, 50, 82)))
@@ -597,13 +596,10 @@ fn warning(ui: &mut Ui, t: &Theme, app: &str) {
                 let c = pos2(r.left() + 8.0, r.center().y);
                 let tri = vec![pos2(c.x, c.y - 7.0), pos2(c.x + 8.0, c.y + 6.5), pos2(c.x - 8.0, c.y + 6.5)];
                 ui.painter().add(egui::Shape::convex_polygon(tri, Color32::from_rgb(240, 178, 50), Stroke::NONE));
-                ui.painter().text(pos2(c.x, c.y + 1.5), Align2::CENTER_CENTER, "!", strong(10.0), Color32::from_rgb(40, 30, 0));
+                ui.painter().text(pos2(c.x, c.y + 1.5), Align2::CENTER_CENTER, "!", bold_font(10.0), Color32::from_rgb(40, 30, 0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    let text = |s: &str| RichText::new(s).size(14.0).line_height(Some(18.0)).color(t.header_primary);
-                    ui.label(text("This form will be submitted to "));
-                    ui.label(text(app).family(egui::FontFamily::Name(crate::style::BOLD.into())));
-                    ui.label(text(". Do not share passwords or other sensitive information."));
+                    body(ui);
                 });
             });
         });
@@ -642,7 +638,7 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
             let focused = ui.memory(|m| m.has_focus(id));
             let out = Frame::none()
                 .fill(Color32::from_black_alpha(31))
-                .stroke(Stroke::new(1.0_f32, if focused { BRAND } else { crate::style::overlay(0.2) }))
+                .stroke(Stroke::new(1.0_f32, if focused { t.accent } else { crate::style::overlay(0.2) }))
                 .rounding(8.0)
                 .inner_margin(Margin::symmetric(12.0, 9.0))
                 .show(ui, |ui| {
@@ -663,7 +659,7 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
             let shown: Vec<&str> = options.iter().filter(|o| picked.contains(&o.value)).map(|o| o.label.as_str()).collect();
             let text = if shown.is_empty() { placeholder.clone() } else { shown.join(", ") };
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if busy { Sense::hover() } else { Sense::click() });
-            ui.painter().rect(rect, 8.0, Color32::from_black_alpha(31), Stroke::new(1.0_f32, if *open { BRAND } else { crate::style::overlay(0.2) }));
+            ui.painter().rect(rect, 8.0, Color32::from_black_alpha(31), Stroke::new(1.0_f32, if *open { t.accent } else { crate::style::overlay(0.2) }));
             let p = ui.painter_at(rect.shrink2(vec2(12.0, 0.0)));
             super::paint_text_emoji(ui, &p, pos2(rect.left() + 12.0, rect.center().y), &text, medium(16.0), if shown.is_empty() { t.text_muted } else { t.text_normal });
             ui.painter().text(pos2(rect.right() - 17.0, rect.center().y), Align2::CENTER_CENTER, icon::CHEVRON_DOWN, icon_font(11.0), t.interactive_normal);
@@ -674,7 +670,7 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
                 ui.add_space(4.0);
                 Frame::none().fill(t.bg_floating).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt(("bot_modal_options", index)).max_height(200.0).show(ui, |ui| {
+                    crate::ui::scroll::vertical().id_salt(("bot_modal_options", index)).max_height(200.0).show(ui, |ui| {
                         for o in options.iter() {
                             let on = picked.contains(&o.value);
                             let (r, b) = ui.allocate_exact_size(vec2(ui.available_width(), if o.description.is_some() { 56.0 } else { 40.0 }), Sense::click());
@@ -683,12 +679,12 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
                             }
                             let p = ui.painter_at(r.shrink2(vec2(8.0, 0.0)));
                             let y = if o.description.is_some() { r.top() + 17.0 } else { r.center().y };
-                            super::paint_text_emoji(ui, &p, pos2(r.left() + 10.0, y), &o.label, strong(14.0), t.header_primary);
+                            super::paint_text_emoji(ui, &p, pos2(r.left() + 10.0, y), &o.label, bold_font(14.0), t.header_primary);
                             if let Some(d) = &o.description {
                                 super::paint_text_emoji(ui, &p, pos2(r.left() + 10.0, r.top() + 39.0), d, FontId::proportional(14.0), t.text_muted);
                             }
                             if on {
-                                ui.painter().text(pos2(r.right() - 18.0, r.center().y), Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), BRAND);
+                                ui.painter().text(pos2(r.right() - 18.0, r.center().y), Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), t.accent);
                             }
                             if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 if on {
@@ -753,8 +749,8 @@ fn files_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut FileField, busy: bool,
                     svg_icon(ui, "file-up", FILE_UP_SVG);
                     // "Drop files here or browse", "browse" opening the file dialog.
                     let font = FontId::proportional(16.0);
-                    let lead = ui.painter().layout_no_wrap(format!("Drop {} here or ", if f.max == 1 { "file" } else { "files" }), font.clone(), t.text_muted);
-                    let link = ui.painter().layout_no_wrap("browse".into(), font, t.text_link);
+                    let lead = ui.painter().layout_no_wrap(crate::i18n::tr(if f.max == 1 { "Drop file here or " } else { "Drop files here or " }).to_string(), font.clone(), t.text_muted);
+                    let link = ui.painter().layout_no_wrap(crate::i18n::tr("browse").into(), font, t.text_link);
                     let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
                     let x = r.center().x - (lead.size().x + link.size().x) / 2.0;
                     let link_rect = Rect::from_min_size(pos2(x + lead.size().x, r.top()), link.size());
@@ -823,7 +819,7 @@ fn file_chip(ui: &mut Ui, t: &Theme, r: Rect, id: egui::Id, path: &std::path::Pa
         ui.painter().rect_filled(pop.shrink(2.0), 6.0, t.bg_hover);
     }
     ui.painter().text(pop.center(), Align2::CENTER_CENTER, icon::DELETE, icon_font(16.0), if b.hovered() { t.danger } else { t.interactive_normal });
-    b.on_hover_text("Remove").on_hover_cursor(CursorIcon::PointingHand).clicked()
+    b.on_hover_text(crate::i18n::tr("Remove")).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 #[cfg(test)]

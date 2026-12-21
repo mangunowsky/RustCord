@@ -25,6 +25,9 @@ const PER_CHANNEL: usize = 50;
 const MAX_PER_CHANNEL: usize = 1000;
 /// The READY snapshot (zlib-compressed JSON, sealed). Bump when its shape changes.
 const READY_FILE: &str = "ready-v2.bin";
+const SOCIAL_FILE: &str = "social-v1.bin";
+/// What the RustCord registry said about the profiles opened (sealed JSON).
+const REGISTRY_FILE: &str = "registry-v1.bin";
 /// Where channels' pages go (sealed JSON).
 const MESSAGES_DIR: &str = "msgs-v2";
 /// What earlier versions left at the top of the cache folder, removed at
@@ -97,10 +100,8 @@ mod seal {
 pub fn make_folders_private() {
     #[cfg(unix)]
     {
-        if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
-            for root in [d.cache_dir(), d.config_dir()] {
-                make_private(root);
-            }
+        for root in [crate::paths::cache_dir(), crate::paths::config_dir()].into_iter().flatten() {
+            make_private(&root);
         }
     }
 }
@@ -120,11 +121,11 @@ pub fn remove_stale() {
     // API responses saved by the RUSTCORD_DUMP_API developer hook (account
     // data, in plain JSON): gone unless that hook is in use right now.
     if crate::diagnostics::dev_var_os("RUSTCORD_DUMP_API").is_none() {
-        if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
-            remove_tree(&d.config_dir().join("api-dump"));
+        if let Some(d) = crate::paths::config_dir() {
+            remove_tree(&d.join("api-dump"));
         }
     }
-    let Some(root) = cache_root() else { return };
+    let Some(root) = crate::paths::cache_dir() else { return };
     for name in STALE {
         remove_tree(&root.join(name));
     }
@@ -149,12 +150,8 @@ pub fn remove_tree(path: &std::path::Path) -> bool {
     !path.exists()
 }
 
-fn cache_root() -> Option<PathBuf> {
-    Some(directories::ProjectDirs::from("dev", "RustCord", "RustCord")?.cache_dir().to_path_buf())
-}
-
 fn account_root(account: Id) -> Option<PathBuf> {
-    Some(cache_root()?.join("accounts").join(account.to_string()))
+    Some(crate::paths::cache_dir()?.join("accounts").join(account.to_string()))
 }
 
 fn dir(account: Id) -> Option<PathBuf> {
@@ -165,7 +162,7 @@ fn dir(account: Id) -> Option<PathBuf> {
 
 /// Move a single-login version's snapshot and messages under its account.
 pub fn adopt_legacy(account: Id) {
-    let (Some(root), Some(new)) = (cache_root(), account_root(account)) else { return };
+    let (Some(root), Some(new)) = (crate::paths::cache_dir(), account_root(account)) else { return };
     if std::fs::create_dir_all(&new).is_err() {
         return;
     }
@@ -257,6 +254,8 @@ pub fn save_ready(account: Id, mut d: Value) {
                 if let Value::Object(g) = g {
                     g.remove("presences");
                     g.remove("voice_states");
+                    // A saved event may have ended since: the next READY has them.
+                    g.remove("guild_scheduled_events");
                 }
             }
         }
@@ -332,6 +331,55 @@ fn load_ready(account: Id) -> Option<Value> {
     (v["user"]["id"].as_str() == Some(account.to_string().as_str())).then_some(v)
 }
 
+/// RelationshipNotifier's copy of an account's friends, groups and servers
+/// (see `social_watch`), as it was saved.
+pub fn load_social(account: Id) -> Option<Vec<u8>> {
+    load_sealed(account, SOCIAL_FILE)
+}
+
+/// Keep that copy (a few KB, and rarely: written right away, so two quick
+/// changes can't overtake each other).
+pub fn save_social(account: Id, json: &[u8]) {
+    save_sealed(account, SOCIAL_FILE, json);
+}
+
+pub fn forget_social(account: Id) {
+    forget_file(account, SOCIAL_FILE);
+}
+
+/// The RustCord registry's answers about the profiles this account opened
+/// (`registry::encode_known`), as saved.
+pub fn load_registry(account: Id) -> Option<Vec<u8>> {
+    load_sealed(account, REGISTRY_FILE)
+}
+
+/// Keep those answers (up to ~100 KB, at most once a minute).
+pub fn save_registry(account: Id, json: &[u8]) {
+    save_sealed(account, REGISTRY_FILE, json);
+}
+
+pub fn forget_registry(account: Id) {
+    forget_file(account, REGISTRY_FILE);
+}
+
+fn load_sealed(account: Id, name: &str) -> Option<Vec<u8>> {
+    seal::open(&std::fs::read(account_root(account)?.join(name)).ok()?)
+}
+
+fn save_sealed(account: Id, name: &str, plain: &[u8]) {
+    let Some(root) = account_root(account) else { return };
+    let Some(sealed) = seal::seal(plain) else { return };
+    if std::fs::create_dir_all(&root).is_ok() {
+        write_atomically(&root.join(name), &sealed);
+    }
+}
+
+fn forget_file(account: Id, name: &str) {
+    if let Some(root) = account_root(account) {
+        let _ = std::fs::remove_file(root.join(name));
+    }
+}
+
 /// Forget what is kept for one account (it logged out, or its login was rejected).
 pub fn forget_account(account: Id) {
     if let Some(root) = account_root(account) {
@@ -350,7 +398,7 @@ pub fn clear_shared() {
         // The provider players' profile: their cookies, so a Spotify or YouTube
         // sign-in. Its browser lets go of the files a moment after the player
         // closes, hence the retries.
-        if let Some(players) = cache_root().map(|r| r.join("embed-player")) {
+        if let Some(players) = crate::paths::cache_dir().map(|r| r.join("embed-player")) {
             for _ in 0..12 {
                 if remove_tree(&players) {
                     break;

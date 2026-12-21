@@ -4,6 +4,7 @@
 
 use super::{bold_font, btn, help, input, link, title, vstr, Act, Btn, Theme, KICK_MEMBERS, MANAGE_GUILD};
 use crate::app::RustCord;
+use crate::i18n::{tr, trf};
 use crate::style::{bold, icon, icon_font, overlay};
 use crate::ui::moderation::{member_search_tag, unix_of};
 use discord::model::{Id, User};
@@ -39,7 +40,7 @@ fn columns(left: f32, w: f32) -> [f32; 4] {
 }
 
 /// How they joined (`join_source_type`), as (what, detail).
-fn join_method(e: &Value) -> (&str, &'static str) {
+pub(super) fn join_method(e: &Value) -> (&str, &'static str) {
     let code = vstr(e, "source_invite_code");
     match e["join_source_type"].as_u64().unwrap_or(0) {
         1 => ("Bot", "Added by an app"),
@@ -54,11 +55,10 @@ fn join_method(e: &Value) -> (&str, &'static str) {
     }
 }
 
-/// "19 days ago" over "3 Nov 2026, 22:29".
+/// "19 days ago" over "Nov 3, 2026, 10:29 PM" (Discord's Members table).
 fn when(unix: i64) -> (String, String) {
-    let Some(dt) = chrono::DateTime::from_timestamp(unix, 0) else { return (String::new(), String::new()) };
-    let local = dt.with_timezone(&chrono::Local);
-    let date = format!("{}, {}", local.format("%-d %b %Y"), local.format(crate::ui::time_fmt()));
+    let Some(local) = crate::dates::local(unix) else { return (String::new(), String::new()) };
+    let date = crate::dates::format(&local, crate::dates::Format::ShortMonthDateTime);
     (crate::ui::relative_time(unix - chrono::Utc::now().timestamp()), date)
 }
 
@@ -82,10 +82,11 @@ impl RustCord {
         }
 
         title(ui, t, "Server Members");
+        self.ss_members_in_channel_list(ui, t, acts, g);
         // "Recent Members", Prune on the right (Discord: Kick Members and Manage Server).
         let can_prune = self.store.has_perm(g, KICK_MEMBERS) && self.store.has_perm(g, MANAGE_GUILD);
         ui.horizontal(|ui| {
-            ui.label(bold("Recent Members").size(16.0).color(t.header_primary));
+            ui.label(bold(tr("Recent Members")).size(16.0).color(t.header_primary));
             if can_prune {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if btn(ui, t, Btn::Secondary, "Prune", true).clicked() {
@@ -114,13 +115,10 @@ impl RustCord {
 
         match self.api_result(&tag) {
             None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading…").color(t.text_muted));
-                });
+                crate::ui::chat_placeholder::user_rows(ui, 1, t.text_normal, 32.0, false);
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(format!("Couldn't load the members: {e}")).color(t.danger));
+                ui.label(RichText::new(trf("Couldn't load the members: {e}", &[("e", &e)])).color(t.danger));
                 ui.add_space(8.0);
                 search |= btn(ui, t, Btn::Secondary, "Try Again", true).clicked();
             }
@@ -135,7 +133,7 @@ impl RustCord {
                     self.ss_member_table(ui, t, acts, g, list);
                     ui.add_space(16.0);
                     let n = list.len();
-                    help(ui, t, &format!("Showing {n} member{}", if n == 1 { "" } else { "s" }));
+                    help(ui, t, &trf(if n == 1 { "Showing 1 member" } else { "Showing {n} members" }, &[("n", &n)]));
                     let total = v["total_result_count"].as_u64().unwrap_or(0) as usize;
                     if total > n && st.limit < MAX {
                         ui.add_space(4.0);
@@ -165,11 +163,13 @@ impl RustCord {
         let (head, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
         let cols = columns(head.left(), w);
         for (x, text) in [(head.left() + 8.0, "NAME"), (cols[0], "MEMBER SINCE"), (cols[1], "JOINED DISCORD"), (cols[2], "JOIN METHOD"), (cols[3], "ROLES")] {
-            ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, text, bold_font(12.0), t.text_muted);
+            ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, tr(text), bold_font(12.0), t.text_muted);
         }
         ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, t.border_subtle));
 
         let mut menu: Option<(User, Pos2)> = None;
+        let mut mod_view: Option<User> = None;
+        let can_mod_view = self.can_mod_view(g);
         for e in list {
             let (row, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -184,18 +184,20 @@ impl RustCord {
             }
             ui.painter().hline(row.x_range(), row.bottom(), Stroke::new(1.0_f32, t.border_subtle));
             let y = row.center().y;
-            let col = |i: usize| Rect::from_min_max(pos2(cols[i], row.top()), pos2(cols.get(i + 1).map_or(row.right() - 40.0, |x| *x) - 8.0, row.bottom()));
+            let buttons = if can_mod_view { 76.0 } else { 40.0 };
+            let col = |i: usize| Rect::from_min_max(pos2(cols[i], row.top()), pos2(cols.get(i + 1).map_or(row.right() - buttons, |x| *x) - 8.0, row.bottom()));
 
             // Name: avatar, server nickname (or display name), username.
             let nick = vstr(m, "nick");
-            let name = if nick.is_empty() { user.display_name() } else { nick };
+            let shown = crate::streamer::name(&user);
+            let name = if nick.is_empty() { &*shown } else { nick };
             let av = Rect::from_center_size(pos2(row.left() + 24.0, y), vec2(32.0, 32.0));
             crate::ui::paint_avatar(ui, av, Some(user.avatar_or_default(64)), name);
             let p = ui.painter_at(Rect::from_min_max(row.min, pos2(cols[0] - 8.0, row.bottom())));
             p.text(pos2(av.right() + 12.0, y - 9.0), Align2::LEFT_CENTER, name, bold_font(14.0), t.header_primary);
-            let under = p.text(pos2(av.right() + 12.0, y + 9.0), Align2::LEFT_CENTER, &user.username, FontId::proportional(12.0), t.text_muted);
+            let under = p.text(pos2(av.right() + 12.0, y + 9.0), Align2::LEFT_CENTER, crate::streamer::username(&user), FontId::proportional(12.0), t.text_muted);
             if unix_of(&m["communication_disabled_until"]).is_some_and(|until| until > now) {
-                p.text(pos2(under.right() + 6.0, y + 9.0), Align2::LEFT_CENTER, "Timed out", FontId::proportional(12.0), t.danger);
+                p.text(pos2(under.right() + 6.0, y + 9.0), Align2::LEFT_CENTER, tr("Timed out"), FontId::proportional(12.0), t.danger);
             }
 
             // Member Since / Joined Discord (from the account's ID).
@@ -206,7 +208,7 @@ impl RustCord {
             let (ago, date) = when((user.id.timestamp_ms() / 1000) as i64);
             cell(ui, t, col(1), cols[1], y, &ago, &date);
             let (what, detail) = join_method(e);
-            cell(ui, t, col(2), cols[2], y, what, detail);
+            cell(ui, t, col(2), cols[2], y, tr(what), tr(detail));
 
             // Roles, highest first, as Discord's chips; "+N" for what doesn't fit.
             let ids: Vec<Id> = m["roles"].as_array().into_iter().flatten().filter_map(Id::from_value).collect();
@@ -233,11 +235,23 @@ impl RustCord {
 
             // More Options (…): the member menu.
             let more = Rect::from_center_size(pos2(row.right() - 20.0, y), vec2(32.0, 32.0));
-            let b = ui.interact(more, egui::Id::new(("ss_member_more", g.0, user.id.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("More Options");
+            let b = ui.interact(more, egui::Id::new(("ss_member_more", g.0, user.id.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr("More Options"));
             if b.hovered() {
                 ui.painter().rect_filled(more, 6.0, overlay(0.12));
             }
             ui.painter().text(more.center(), Align2::CENTER_CENTER, icon::MORE, icon_font(16.0), if b.hovered() { t.interactive_hover } else { t.interactive_normal });
+            // Open Mod View: beside More Options.
+            if can_mod_view {
+                let open = Rect::from_center_size(pos2(row.right() - 56.0, y), vec2(32.0, 32.0));
+                let o = ui.interact(open, egui::Id::new(("ss_member_mod_view", g.0, user.id.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr("Open Mod View"));
+                if o.hovered() {
+                    ui.painter().rect_filled(open, 6.0, overlay(0.12));
+                }
+                ui.painter().text(open.center(), Align2::CENTER_CENTER, icon::SHIELD, icon_font(16.0), if o.hovered() { t.interactive_hover } else { t.interactive_normal });
+                if o.clicked() {
+                    mod_view = Some(user.clone());
+                }
+            }
             if b.clicked() {
                 menu = Some((user, pos2(more.right() - 220.0, more.bottom() + 4.0)));
             } else if resp.secondary_clicked() {
@@ -247,6 +261,32 @@ impl RustCord {
         if let Some((user, at)) = menu {
             acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.open_member_menu(g, user, at))));
         }
+        // Discord closes the settings and opens the panel beside the server's chat.
+        if let Some(user) = mod_view {
+            acts.push(Act::Close);
+            acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.open_mod_view(g, user))));
+        }
+    }
+
+    /// "Show Members In Channel List": a server that isn't a Community one
+    /// gets the Members page (and Mod View's place beside it) when it's on.
+    fn ss_members_in_channel_list(&self, ui: &mut Ui, t: &Theme, acts: &mut Vec<Act>, g: Id) {
+        use super::safety_pages::{features_with, has_feature, patch_guild};
+        const FEATURE: &str = "ENABLED_MODERATION_EXPERIENCE_FOR_NON_COMMUNITY";
+        let Some(Ok(v)) = self.api_result(&super::tag_guild(g)) else { return };
+        if has_feature(v, "COMMUNITY") {
+            return;
+        }
+        let mut on = has_feature(v, FEATURE);
+        let can = self.store.has_perm(g, MANAGE_GUILD) && !self.guild_saving(g);
+        let desc = tr("Enabling this will show the members page in the channel list, allowing you to quickly see who's recently joined your server, and find any users flagged for unusual activity.");
+        ui.add_enabled_ui(can, |ui| {
+            if super::switch_row(ui, t, tr("Show Members In Channel List"), Some(desc), &mut on) {
+                let features = if on { features_with(v, &[FEATURE], &[]) } else { features_with(v, &[], &[FEATURE]) };
+                patch_guild(acts, g, json!({ "features": features }));
+            }
+        });
+        ui.add_space(20.0);
     }
 
     /// Discord's member search, newest first; `query` matches usernames.

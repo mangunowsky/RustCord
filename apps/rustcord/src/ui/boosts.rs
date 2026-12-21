@@ -13,14 +13,14 @@
 //! Discord confirms in its own dialogs: those buttons are drawn the same and
 //! open the matching page on discord.com.
 
-use super::guild_pages::{boost_level, has_feature, modal_frame, rgb, strong};
+use super::guild_pages::{boost_level, has_feature, modal_frame};
 use crate::app::RustCord;
-use crate::style::{icon, icon_font, medium, rgba, Theme};
+use crate::style::{bold_font, icon, icon_font, medium, rgb, rgba, Theme};
 use chrono::{DateTime, Local};
 use discord::model::{permissions, Guild, Id, User};
 use eframe::egui::{
     self, load::Bytes, pos2, text::LayoutJob, vec2, Align2, CentralPanel, Color32, FontId, Frame, Galley, Pos2, Rect, Rounding,
-    ScrollArea, Sense, Shadow, SidePanel, Stroke, TextFormat, TopBottomPanel, Ui,
+    Sense, Shadow, SidePanel, Stroke, TextFormat, TopBottomPanel, Ui,
 };
 use reqwest::Method;
 use serde_json::Value;
@@ -55,9 +55,6 @@ const BADGE_PACKS_IMAGE: &str = "https://cdn.discordapp.com/assets/content/8dd1f
 
 /// Discord's --guild-boosting-pink-refresh.
 const PINK: Color32 = Color32::from_rgb(255, 76, 210);
-const BRAND: Color32 = Color32::from_rgb(88, 101, 242);
-const BRAND_HOVER: Color32 = Color32::from_rgb(68, 82, 187);
-const BRAND_ACTIVE: Color32 = Color32::from_rgb(58, 72, 163);
 /// --status-positive / --text-feedback-positive.
 const POSITIVE: Color32 = Color32::from_rgb(61, 158, 96);
 const POSITIVE_TEXT: Color32 = Color32::from_rgb(94, 180, 121);
@@ -122,6 +119,15 @@ const ICONS: &[(&str, &[(bool, &str)])] = &[
     ("error", &[(true, "M12 23a11 11 0 1 0 0-22 11 11 0 0 0 0 22Zm1.44-15.94L13.06 14a1.06 1.06 0 0 1-2.12 0l-.38-6.94a1 1 0 0 1 1-1.06h.88a1 1 0 0 1 1 1.06Zm-.19 10.69a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z")]),
     ("play", &[(false, "M9.25 3.35C7.87 2.45 6 3.38 6 4.96v14.08c0 1.58 1.87 2.5 3.25 1.61l10.85-7.04a1.9 1.9 0 0 0 0-3.22L9.25 3.35Z")]),
     ("close", &[(false, "M19.3 20.7a1 1 0 0 0 1.4-1.4L13.42 12l7.3-7.3a1 1 0 0 0-1.42-1.4L12 10.58l-7.3-7.3a1 1 0 0 0-1.4 1.42L10.58 12l-7.3 7.3a1 1 0 1 0 1.42 1.4L12 13.42l7.3 7.3Z")]),
+    // (These two are Server Settings → Roles' role icon and gradient colours.)
+    (
+        "image-plus",
+        &[
+            (false, "M2 5a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v8.67c0 .12-.34.17-.39.06A2.87 2.87 0 0 0 19 12a3 3 0 0 0-2.7 1.7c-.1.18-.36.22-.48.06l-.47-.63a2 2 0 0 0-3.2 0L9.93 16.1l-.5-.64a1.5 1.5 0 0 0-2.35 0l-1.86 2.32A.75.75 0 0 0 5.81 19h5.69c.28 0 .5.23.54.5.17.95.81 1.68 1.69 2.11.11.06.06.39-.06.39H5a3 3 0 0 1-3-3V5Zm8.2.98c.23-.91-.88-1.55-1.55-.9a.93.93 0 0 1-1.3 0c-.67-.65-1.78-.01-1.55.9a.93.93 0 0 1-.65 1.12c-.9.26-.9 1.54 0 1.8.48.14.77.63.65 1.12-.23.91.88 1.55 1.55.9a.93.93 0 0 1 1.3 0c.67.65 1.78.01 1.55-.9a.93.93 0 0 1 .65-1.12c.9-.26.9-1.54 0-1.8a.93.93 0 0 1-.65-1.12Z"),
+            (false, "M19 14a1 1 0 0 1 1 1v3h3a1 1 0 0 1 0 2h-3v3a1 1 0 0 1-2 0v-3h-3a1 1 0 1 1 0-2h3v-3a1 1 0 0 1 1-1Z"),
+        ],
+    ),
+    ("eyedropper", &[(false, "m15.93 3.04-1.82 1.83-.58-.58a2.74 2.74 0 0 0-3.87 0l-.78.78a.69.69 0 0 0 0 .97l9.08 9.08c.27.27.7.27.97 0l.78-.78a2.74 2.74 0 0 0 0-3.87l-.58-.58 1.83-1.82a3.55 3.55 0 0 0-5.03-5.03ZM9.58 9.85a.91.91 0 0 1 1.29 0l3.28 3.28c.35.36.35.94 0 1.3l-4.42 4.4a4.57 4.57 0 0 1-2.47 1.28 1.5 1.5 0 0 0-1 .75 2.28 2.28 0 1 1-3.12-3.12c.37-.22.68-.58.75-1 .16-.93.6-1.8 1.28-2.47l4.4-4.42Z")]),
 ];
 
 /// The icon `name` as a white SVG (tinted when drawn, so one texture serves
@@ -152,7 +158,7 @@ fn icon_source(name: &str) -> Option<egui::ImageSource<'static>> {
 }
 
 /// Paint icon `name` in a `size` px box whose top-left is `at`.
-fn paint_icon(ui: &Ui, name: &str, at: Pos2, size: f32, color: Color32) {
+pub(super) fn paint_icon(ui: &Ui, name: &str, at: Pos2, size: f32, color: Color32) {
     if let Some(src) = icon_source(name) {
         egui::Image::new(src).tint(color).show_loading_spinner(false).paint_at(ui, Rect::from_min_size(at, vec2(size, size)));
     }
@@ -424,7 +430,7 @@ fn parse_activity(v: &Value, store: &crate::store::Store, me: Option<Id>, now: i
             }
         }
         let user = <User as serde::Deserialize>::deserialize(&s["user"]).ok().filter(|u| u.id.0 != 0).or_else(|| store.users.get(&uid).cloned());
-        let user = user.unwrap_or_else(|| User { id: uid, username: "Unknown User".into(), ..Default::default() });
+        let user = user.unwrap_or_else(|| User { id: uid, username: crate::i18n::tr("Unknown User").into(), ..Default::default() });
         let (phase, at) = boost_phase(started, ends, ended, now);
         list.push(Activity { user, phase, at });
     }
@@ -537,17 +543,17 @@ fn modc(a: f32) -> Color32 {
 
 /// One line of text in a `line` px tall box whose top-left is `at`.
 fn line(p: &egui::Painter, at: Pos2, line: f32, text: &str, font: FontId, color: Color32) -> Rect {
-    p.text(pos2(at.x, at.y + line / 2.0), Align2::LEFT_CENTER, text, font, color)
+    p.text(pos2(at.x, at.y + line / 2.0), Align2::LEFT_CENTER, crate::i18n::tr(text), font, color)
 }
 
 fn width(ui: &Ui, text: &str, font: FontId) -> f32 {
-    ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x
+    ui.painter().layout_no_wrap(crate::i18n::tr(text).to_string(), font, Color32::WHITE).size().x
 }
 
 /// Text wrapped at `width` with `line` px rows.
 fn wrapped(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, line: f32, center: bool) -> Arc<Galley> {
     let mut job = LayoutJob::default();
-    job.append(text, 0.0, TextFormat { font_id: font, color, line_height: Some(line), ..Default::default() });
+    job.append(crate::i18n::tr(text), 0.0, TextFormat { font_id: font, color, line_height: Some(line), ..Default::default() });
     job.wrap.max_width = width;
     if center {
         job.halign = egui::Align::Center;
@@ -614,20 +620,27 @@ fn vignette(p: &egui::Painter, rect: Rect, r: f32, rgb: [u8; 3], inner: f32, out
 
 /// "{n} Boost(s)", with Discord's "+" for "from".
 fn cost_text(cost: u32, plus: bool) -> String {
-    format!("{cost}{} Boost{}", if plus { "+" } else { "" }, if cost == 1 { "" } else { "s" })
+    let template = match (plus, cost == 1) {
+        (false, true) => "{cost} Boost",
+        (false, false) => "{cost} Boosts",
+        (true, true) => "{cost}+ Boost",
+        (true, false) => "{cost}+ Boosts",
+    };
+    crate::i18n::trf(template, &[("cost", &cost)])
 }
 
+/// "12/5", "5.12.": Discord's boost dates (month and day).
 fn day_month(ms: i64) -> String {
-    DateTime::from_timestamp_millis(ms).map(|d| d.with_timezone(&Local).format("%d/%m").to_string()).unwrap_or_default()
+    DateTime::from_timestamp_millis(ms).map(|d| crate::dates::format(&d.with_timezone(&Local), crate::dates::Format::DayMonth)).unwrap_or_default()
 }
 
 /// Recent Activity's date: Today, Yesterday or the date.
 fn activity_date(ms: i64, today: chrono::NaiveDate) -> String {
     let Some(d) = DateTime::from_timestamp_millis(ms).map(|d| d.with_timezone(&Local)) else { return String::new() };
     match (today - d.date_naive()).num_days() {
-        0 => "Today".into(),
-        1 => "Yesterday".into(),
-        _ => d.format("%d/%m/%Y").to_string(),
+        0 => crate::i18n::tr("Today").into(),
+        1 => crate::i18n::tr("Yesterday").into(),
+        _ => crate::dates::format(&d, crate::dates::Format::Date),
     }
 }
 
@@ -650,14 +663,15 @@ fn button_bg(ui: &Ui, t: &Theme, rect: Rect, id: egui::Id, look: Look, alpha: f3
     let alpha = if enabled { alpha } else { alpha * 0.5 };
     let (fill, border) = match look {
         Look::Primary => {
+            let [rest, hovered, pressed] = t.accent_fills();
             let c = if !live {
-                BRAND
+                rest
             } else if resp.is_pointer_button_down_on() {
-                BRAND_ACTIVE
+                pressed
             } else if resp.hovered() {
-                BRAND_HOVER
+                hovered
             } else {
-                BRAND
+                rest
             };
             (c, rgba(255, 255, 255, 20))
         }
@@ -753,7 +767,7 @@ fn card_footer(ui: &Ui, t: &Theme, r: Rect, id: egui::Id, h: f32, cost: Option<S
     if a > 0.0 {
         if let Some(cost) = &cost {
             paint_icon(ui, "gem", pos2(r.left() + 17.0, y), 18.0, fade(PINK, a));
-            line(p, pos2(r.left() + 41.0, y), 18.0, cost, strong(14.0), fade(t.interactive_normal, a));
+            line(p, pos2(r.left() + 41.0, y), 18.0, cost, bold_font(14.0), fade(t.interactive_normal, a));
         }
         let (name, color, text_color, text) = match badge {
             Badge::None => ("", Color32::TRANSPARENT, Color32::TRANSPARENT, ""),
@@ -761,9 +775,9 @@ fn card_footer(ui: &Ui, t: &Theme, r: Rect, id: egui::Id, h: f32, cost: Option<S
             Badge::Expires(s) => ("error", WARNING, t.tint_text(WARNING_TEXT), s.as_str()),
         };
         if !text.is_empty() {
-            let w = width(ui, text, strong(14.0));
+            let w = width(ui, text, bold_font(14.0));
             let x = r.right() - 17.0 - w;
-            line(p, pos2(x, y), 18.0, text, strong(14.0), fade(text_color, a));
+            line(p, pos2(x, y), 18.0, text, bold_font(14.0), fade(text_color, a));
             paint_icon(ui, name, pos2(x - 22.0, y + 1.0), 16.0, fade(color, a));
         }
     }
@@ -776,13 +790,13 @@ fn card_footer(ui: &Ui, t: &Theme, r: Rect, id: egui::Id, h: f32, cost: Option<S
     let fg = fade(Color32::WHITE, if enabled { h } else { h * 0.5 });
     match button {
         CardButton::Text(label) => {
-            p.text(b.center(), Align2::CENTER_CENTER, *label, medium(16.0), fg);
+            p.text(b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), medium(16.0), fg);
         }
         CardButton::Enable(cost, _) => enable_label(ui, b, "Enable", "gem", *cost, fg),
         CardButton::None => {}
     }
     let resp = match tip {
-        Some(tip) => resp.on_hover_text(tip),
+        Some(tip) => resp.on_hover_text(crate::i18n::tr(tip)),
         None => resp,
     };
     resp.clicked()
@@ -792,6 +806,7 @@ fn card_footer(ui: &Ui, t: &Theme, r: Rect, id: egui::Id, h: f32, cost: Option<S
 /// the gem, the price.
 fn enable_label(ui: &Ui, b: Rect, word: &str, gem: &str, cost: u32, fg: Color32) {
     let p = ui.painter();
+    let word = crate::i18n::tr(word);
     let cost = cost.to_string();
     let (w1, w2, w3) = (width(ui, word, medium(16.0)), width(ui, "\u{2022}", medium(16.0)), width(ui, &cost, medium(16.0)));
     let total = w1 + 6.0 + w2 + 4.0 + 4.0 + 18.0 + 4.0 + w3;
@@ -953,7 +968,7 @@ impl RustCord {
         let admin = self.store.has_perm(gid, permissions::MANAGE_GUILD);
         let has_tags = has_feature(g, "GUILD_TAGS");
         let badge_of = |status: Status, ends: Option<i64>| match (ends, status) {
-            (Some(e), _) => Badge::Expires(format!("Expires {}", day_month(e))),
+            (Some(e), _) => Badge::Expires(crate::i18n::trf("Expires {date}", &[("date", &day_month(e))])),
             (None, Status::Level) => Badge::On("Included in Level 3".into()),
             (None, Status::Inactive) => Badge::None,
             (None, _) => Badge::On("Enabled".into()),
@@ -974,7 +989,7 @@ impl RustCord {
                 (CardButton::None, None)
             } else {
                 let missing = p.dependency.as_deref().filter(|d| !data.unlocked.contains_key(*d)).and_then(|d| data.powerup(d));
-                let tip = missing.map(|m| format!("You need to activate {} first.", m.title));
+                let tip = missing.map(|m| crate::i18n::trf("You need to activate {title} first.", &[("title", &m.title)]));
                 (CardButton::Enable(p.cost, missing.is_none()), tip)
             }
         };
@@ -1040,7 +1055,7 @@ impl RustCord {
                         active: ends.is_none() && active,
                         warning: ends.is_some(),
                         badge: match ends {
-                            Some(e) => Badge::Expires(format!("Expires {}", day_month(e))),
+                            Some(e) => Badge::Expires(crate::i18n::trf("Expires {date}", &[("date", &day_month(e))])),
                             None if active => Badge::On("Enabled".into()),
                             None => Badge::None,
                         },
@@ -1063,9 +1078,11 @@ impl RustCord {
         };
         let needed = spent.saturating_sub(data.lasting);
         let losing = (!expiring.is_empty() && needed > 0).then(|| {
-            let mut text = format!("This server needs {needed} more Boost{} to keep these perks: {}", if needed == 1 { "" } else { "s" }, expiring.join(", "));
+            let template = if needed == 1 { "This server needs {needed} more Boost to keep these perks: {perks}" } else { "This server needs {needed} more Boosts to keep these perks: {perks}" };
+            let mut text = crate::i18n::trf(template, &[("needed", &needed), ("perks", &expiring.join(", "))]);
             if data.unlocked.get(SKU_INVITE_LINK).is_some_and(|e| e.is_some()) {
-                text.push_str("\nYour Custom Invite Link will stop working immediately, but the URL will be reserved for you for 30 more days before it's released.");
+                text.push('\n');
+                text.push_str(crate::i18n::tr("Your Custom Invite Link will stop working immediately, but the URL will be reserved for you for 30 more days before it's released."));
             }
             text
         });
@@ -1083,7 +1100,7 @@ impl RustCord {
         let store = &self.store;
         let name_of = |u: &User| -> (String, Color32) {
             let m = store.members.get(&(gid, u.id));
-            let name = m.and_then(|m| m.nick.clone()).unwrap_or_else(|| u.username.clone());
+            let name = m.and_then(|m| m.nick.clone()).unwrap_or_else(|| crate::streamer::username(u).into_owned());
             let color = m.and_then(|m| store.role_color(Some(gid), &m.roles)).map(rgb).unwrap_or(t.text_normal);
             (name, color)
         };
@@ -1097,7 +1114,7 @@ impl RustCord {
             surface(ui, &t, r, 0.0, t.bg_primary, depth(&t, Depth::Lower));
             ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, t.border_subtle));
             ui.painter().text(pos2(r.left() + 25.0, r.center().y), Align2::CENTER_CENTER, icon::BOOST, icon_font(20.0), t.text_muted);
-            ui.painter().text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, "Server Boosts", medium(16.0), t.header_primary);
+            ui.painter().text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Server Boosts"), medium(16.0), t.header_primary);
         });
 
         // Right: the Server Boosts counts or the booster card, then Recent Activity.
@@ -1110,7 +1127,7 @@ impl RustCord {
             let mut y = side.top();
             if admin {
                 // "Server Boosts" — Learn More; Available / Spent / Total; the button.
-                line(ui.painter(), pos2(x0 + 16.0, y + 16.0), 20.0, "Server Boosts", strong(16.0), t.header_primary);
+                line(ui.painter(), pos2(x0 + 16.0, y + 16.0), 20.0, "Server Boosts", bold_font(16.0), t.header_primary);
                 let lw = width(ui, "Learn More", medium(14.0));
                 let link = Rect::from_min_size(pos2(x0 + 16.0 + inner_w - lw, y + 17.0), vec2(lw, 18.0));
                 let lr = ui.interact(link, egui::Id::new("gp_boosts_learn"), Sense::click());
@@ -1129,25 +1146,25 @@ impl RustCord {
                     p.rect_stroke(r.shrink(0.5), 8.0, Stroke::new(1.0_f32, modc(0.04)));
                     let (gem, num) = if i == 0 { (PINK, t.header_primary) } else { (t.text_muted, t.text_muted) };
                     let n = n.to_string();
-                    let nw = width(ui, &n, strong(20.0));
+                    let nw = width(ui, &n, bold_font(20.0));
                     let x = r.center().x - (18.0 + 4.0 + nw) / 2.0;
                     paint_icon(ui, "gem", pos2(x, r.top() + 20.0), 18.0, gem);
-                    line(p, pos2(x + 22.0, r.top() + 17.0), 24.0, &n, strong(20.0), num);
-                    p.text(pos2(r.center().x, r.top() + 50.0), Align2::CENTER_CENTER, label, FontId::proportional(14.0), t.text_muted);
+                    line(p, pos2(x + 22.0, r.top() + 17.0), 24.0, &n, bold_font(20.0), num);
+                    p.text(pos2(r.center().x, r.top() + 50.0), Align2::CENTER_CENTER, crate::i18n::tr(label), FontId::proportional(14.0), t.text_muted);
                 }
                 let b = Rect::from_min_size(pos2(x0 + 16.0, y + 128.0), vec2(inner_w, 44.0));
                 let br = button_bg(ui, &t, b, egui::Id::new("gp_boosts_boost"), Look::Quiet, 1.0, true);
                 let tw = width(ui, "Boost This Server", medium(14.0));
                 let x = b.center().x - (24.0 + tw) / 2.0;
                 paint_icon(ui, "gem", pos2(x, b.center().y - 9.0), 18.0, PINK);
-                ui.painter().text(pos2(x + 24.0, b.center().y), Align2::LEFT_CENTER, "Boost This Server", medium(14.0), t.text_normal);
+                ui.painter().text(pos2(x + 24.0, b.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Boost This Server"), medium(14.0), t.text_normal);
                 if br.clicked() {
                     acts.push(Act::Boost);
                 }
                 y += 188.0;
                 // Notices: a free Level 3, perks about to lapse.
                 if tier_override || losing.is_some() {
-                    line(ui.painter(), pos2(x0 + 16.0, y), 20.0, "Notices", strong(16.0), t.header_primary);
+                    line(ui.painter(), pos2(x0 + 16.0, y), 20.0, "Notices", bold_font(16.0), t.header_primary);
                     y += 28.0;
                     if tier_override {
                         let g = wrapped(ui, "Your server has the perks of every level, plus some additional ones. Any other perks still need to be purchased with boosts", FontId::proportional(14.0), t.text_normal, inner_w - 26.0, 18.0, false);
@@ -1163,7 +1180,7 @@ impl RustCord {
                         let r = Rect::from_min_size(pos2(x0 + 16.0, y), vec2(inner_w, 25.0 + 24.0 + 8.0 + 20.0 + 4.0 + g.size().y + 25.0));
                         ui.painter().rect_filled(r, 8.0, rgba(WARNING.r(), WARNING.g(), WARNING.b(), 26));
                         paint_icon(ui, "error", pos2(r.center().x - 12.0, r.top() + 25.0), 24.0, warn);
-                        ui.painter().text(pos2(r.center().x, r.top() + 67.0), Align2::CENTER_CENTER, "You\u{2019}re about to lose perks!", strong(16.0), warn);
+                        ui.painter().text(pos2(r.center().x, r.top() + 67.0), Align2::CENTER_CENTER, crate::i18n::tr("You\u{2019}re about to lose perks!"), bold_font(16.0), warn);
                         ui.painter().galley(pos2(r.center().x, r.top() + 81.0), g, t.text_normal);
                         y = r.bottom() + 8.0;
                     }
@@ -1176,7 +1193,7 @@ impl RustCord {
                 egui::Image::new(video_thumbnail()).texture_options(super::SMOOTH).rounding(10.0).show_loading_spinner(false).paint_at(ui, v.shrink(1.0));
                 vignette(ui.painter(), v.shrink(1.0), 9.0, [26, 26, 30], 0.2, 0.85);
                 ui.painter().rect_stroke(v.shrink(0.5), 10.0, Stroke::new(1.0_f32, t.border_subtle));
-                line(ui.painter(), v.min + vec2(13.0, 13.0), 18.0, "How do Boosts work?", strong(14.0), Color32::WHITE);
+                line(ui.painter(), v.min + vec2(13.0, 13.0), 18.0, "How do Boosts work?", bold_font(14.0), Color32::WHITE);
                 ui.painter().circle_filled(v.center(), 24.0, rgba(0, 0, 0, 153));
                 paint_icon(ui, "play", v.center() - vec2(11.0, 12.0), 24.0, rgba(255, 255, 255, 153));
                 if vr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1191,8 +1208,8 @@ impl RustCord {
                 };
                 let mut job = LayoutJob::default();
                 let font = FontId::proportional(14.0);
-                job.append(body, 0.0, TextFormat { font_id: font.clone(), color: t.text_normal, line_height: Some(18.0), ..Default::default() });
-                job.append("Learn More", 0.0, TextFormat { font_id: font, color: t.text_link, line_height: Some(18.0), ..Default::default() });
+                job.append(crate::i18n::tr(body), 0.0, TextFormat { font_id: font.clone(), color: t.text_normal, line_height: Some(18.0), ..Default::default() });
+                job.append(crate::i18n::tr("Learn More"), 0.0, TextFormat { font_id: font, color: t.text_link, line_height: Some(18.0), ..Default::default() });
                 // (2 px of slack: at some zoom levels the first line is a hair wider
                 // than Discord's and would wrap a word early.)
                 job.wrap.max_width = inner_w - 32.0;
@@ -1204,7 +1221,7 @@ impl RustCord {
                 surface(ui, &t, card, CARD_R, t.bg_primary, depth(&t, Depth::Lower));
                 ui.painter().rect_stroke(card.shrink(0.5), CARD_R, Stroke::new(1.0_f32, t.border_subtle));
                 let cx = card.center().x;
-                ui.painter().text(pos2(cx, card.top() + 27.0), Align2::CENTER_CENTER, title, strong(16.0), t.header_primary);
+                ui.painter().text(pos2(cx, card.top() + 27.0), Align2::CENTER_CENTER, crate::i18n::tr(title), bold_font(16.0), t.header_primary);
                 // "Learn More": the link part of the wrapped text.
                 let origin = pos2(cx, card.top() + 41.0);
                 let mut link = Rect::NOTHING;
@@ -1226,14 +1243,14 @@ impl RustCord {
                 let mut cy = card.top() + 41.0 + text.size().y + 16.0;
                 if let Some((me, name, color)) = &example {
                     let message = "wow, this looks so cool";
-                    let name_w = width(ui, name, strong(16.0));
+                    let name_w = width(ui, name, bold_font(16.0));
                     let content = (name_w + 4.0 + 14.0).max(width(ui, message, medium(16.0)));
                     let m = Rect::from_min_size(pos2(cx - (content + 78.0) / 2.0, cy), vec2(content + 78.0, 66.0));
                     ui.painter().rect_stroke(m.shrink(0.5), 8.0, Stroke::new(1.0_f32, t.border_subtle));
                     let av = Rect::from_min_size(m.min + vec2(13.0, 13.0), vec2(40.0, 40.0));
                     super::paint_avatar(ui, av, Some(me.avatar_or_default(80)), name);
                     let tx = av.right() + 12.0;
-                    line(ui.painter(), pos2(tx, m.top() + 13.0), 20.0, name, strong(16.0), *color);
+                    line(ui.painter(), pos2(tx, m.top() + 13.0), 20.0, name, bold_font(16.0), *color);
                     paint_icon(ui, "gem", pos2(tx + name_w + 4.0, m.top() + 16.0), 14.0, PINK);
                     line(ui.painter(), pos2(tx, m.top() + 33.0), 20.0, message, medium(16.0), t.text_normal);
                     cy = m.bottom() + 16.0;
@@ -1243,7 +1260,7 @@ impl RustCord {
                 let tw = width(ui, "Boost This Server", medium(16.0));
                 let x = b.center().x - (24.0 + tw) / 2.0;
                 paint_icon(ui, "gem", pos2(x, b.center().y - 9.0), 18.0, Color32::WHITE);
-                ui.painter().text(pos2(x + 24.0, b.center().y), Align2::LEFT_CENTER, "Boost This Server", medium(16.0), Color32::WHITE);
+                ui.painter().text(pos2(x + 24.0, b.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Boost This Server"), medium(16.0), Color32::WHITE);
                 if br.clicked() {
                     acts.push(Act::Boost);
                 }
@@ -1256,7 +1273,7 @@ impl RustCord {
             if data.activity.is_empty() {
                 return;
             }
-            line(ui.painter(), pos2(x0 + 16.0, y + 8.0), 20.0, "Recent Activity", strong(16.0), t.header_primary);
+            line(ui.painter(), pos2(x0 + 16.0, y + 8.0), 20.0, "Recent Activity", bold_font(16.0), t.header_primary);
             y += 36.0;
             let list = Rect::from_min_max(pos2(x0, y), side.max);
             if list.height() <= 0.0 {
@@ -1264,7 +1281,7 @@ impl RustCord {
             }
             let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
             lui.set_clip_rect(list.intersect(ui.clip_rect()));
-            ScrollArea::vertical().id_salt(("gp_boost_activity", gid.0)).auto_shrink([false, false]).show(&mut lui, |ui| {
+            crate::ui::scroll::vertical().id_salt(("gp_boost_activity", gid.0)).auto_shrink([false, false]).show(&mut lui, |ui| {
                 let n = data.activity.len();
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), n as f32 * 28.0 - 8.0 + 16.0), Sense::hover());
                 let clip = ui.clip_rect();
@@ -1282,9 +1299,9 @@ impl RustCord {
                     };
                     paint_icon(ui, ic, row.min + vec2(0.0, 1.0), 18.0, color);
                     let what = match a.phase {
-                        Phase::Gave => "gave 1 boost.".to_string(),
-                        Phase::Expiring(e) => format!("boost expiring {}.", day_month(e)),
-                        Phase::Expired => "1 boost expired.".to_string(),
+                        Phase::Gave => crate::i18n::tr("gave 1 boost.").to_string(),
+                        Phase::Expiring(e) => crate::i18n::trf("boost expiring {date}.", &[("date", &day_month(e))]),
+                        Phase::Expired => crate::i18n::tr("1 boost expired.").to_string(),
                     };
                     let when = activity_date(a.at, today);
                     let when_w = width(ui, &when, medium(12.0));
@@ -1294,7 +1311,7 @@ impl RustCord {
                     // The name gives way (ellipsis) so the rest always fits.
                     let (name, name_color) = name_of(&a.user);
                     let room = (ts.left() - 8.0 - what_w - 4.0 - (row.left() + 22.0)).max(24.0);
-                    let mut job = LayoutJob::single_section(name, TextFormat { font_id: strong(16.0), color: name_color, ..Default::default() });
+                    let mut job = LayoutJob::single_section(name, TextFormat { font_id: bold_font(16.0), color: name_color, ..Default::default() });
                     job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
                     let ng = ui.fonts(|f| f.layout_job(job));
                     let name_rect = Rect::from_min_size(pos2(row.left() + 22.0, row.center().y - ng.size().y / 2.0), ng.size());
@@ -1303,9 +1320,12 @@ impl RustCord {
                     if ui.interact(name_rect, egui::Id::new(("gp_boost_who", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         acts.push(Act::Profile(a.user.clone(), row.left_top() - vec2(330.0, 0.0)));
                     }
-                    let full = DateTime::from_timestamp_millis(a.at).map(|d| d.with_timezone(&Local).format(if super::hour24() { "%A, %-d %B %Y at %H:%M" } else { "%A, %-d %B %Y at %I:%M %P" }).to_string());
-                    if let Some(full) = full {
-                        ui.interact(ts, egui::Id::new(("gp_boost_when", i)), Sense::hover()).on_hover_text(full);
+                    // The full date, made only while hovered.
+                    let unix = a.at.div_euclid(1000);
+                    if crate::dates::local(unix).is_some() {
+                        ui.interact(ts, egui::Id::new(("gp_boost_when", i)), Sense::hover()).on_hover_ui(|ui| {
+                            ui.label(&*crate::dates::cached(unix, crate::dates::Shown::Format(crate::dates::Format::FullDateTime)));
+                        });
                     }
                 }
             });
@@ -1315,7 +1335,7 @@ impl RustCord {
         CentralPanel::default().frame(Frame::none()).show_inside(ui, |ui| {
             let area = ui.max_rect();
             surface(ui, &t, area, 0.0, t.bg_primary, depth(&t, Depth::Lowest));
-            ScrollArea::vertical().id_salt(("gp_boosts_scroll", gid.0)).auto_shrink([false, false]).show(ui, |ui| {
+            crate::ui::scroll::vertical().id_salt(("gp_boosts_scroll", gid.0)).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // Discord keeps an 8 px scrollbar gutter; sections are 1200 px at most.
                 let full = (ui.available_width() - 8.0).max(0.0);
@@ -1325,7 +1345,7 @@ impl RustCord {
                 let heading = |ui: &mut Ui, title: &str, text: &str| {
                     let g = wrapped(ui, text, FontId::proportional(14.0), t.text_normal, inner, 18.0, false);
                     let (r, _) = ui.allocate_exact_size(vec2(full, 24.0 + g.size().y), Sense::hover());
-                    line(ui.painter(), pos2(left + 24.0, r.top()), 24.0, title, strong(20.0), t.header_primary);
+                    line(ui.painter(), pos2(left + 24.0, r.top()), 24.0, title, bold_font(20.0), t.header_primary);
                     ui.painter().galley(pos2(left + 24.0, r.top() + 24.0), g, t.text_normal);
                 };
                 ui.add_space(24.0);
@@ -1397,7 +1417,7 @@ impl RustCord {
                         // Title and perks.
                         let (fg, ic) = if c.active { (t.text_normal, t.text_normal) } else { (t.text_muted, t.text_muted) };
                         let tp = ui.painter_at(r.shrink2(vec2(17.0, 1.0)));
-                        line(&tp, pos2(r.left() + 17.0, r.top() + 71.0), 20.0, &c.title, strong(16.0), fg);
+                        line(&tp, pos2(r.left() + 17.0, r.top() + 71.0), 20.0, &c.title, bold_font(16.0), fg);
                         let mut y = r.top() + 107.0;
                         for (name, text) in CARD_PERKS[i.min(2)] {
                             paint_icon(ui, name, pos2(r.left() + 17.0, y), 18.0, ic);
@@ -1495,14 +1515,14 @@ impl RustCord {
                             egui::Image::new(url.as_str()).texture_options(super::SMOOTH).rounding(rounding).show_loading_spinner(false).paint_at(ui, img);
                         }
                         if c.beta {
-                            let g = p.layout_no_wrap("BETA".into(), strong(12.0), Color32::WHITE);
+                            let g = p.layout_no_wrap("BETA".into(), bold_font(12.0), Color32::WHITE);
                             let chip = Rect::from_min_size(pos2(r.right() - 13.0 - g.size().x - 12.0, r.top() + 13.0), vec2(g.size().x + 12.0, 16.0));
-                            p.rect_filled(chip, 8.0, BRAND);
+                            p.rect_filled(chip, 8.0, t.accent);
                             p.galley(pos2(chip.left() + 6.0, chip.center().y - g.size().y / 2.0), g, Color32::WHITE);
                         }
                         let fg = if c.active { t.text_normal } else { t.text_muted };
                         let tp = ui.painter_at(r.shrink2(vec2(17.0, 1.0)));
-                        line(&tp, pos2(r.left() + 17.0, r.top() + 197.0), 20.0, &c.title, strong(16.0), fg);
+                        line(&tp, pos2(r.left() + 17.0, r.top() + 197.0), 20.0, &c.title, bold_font(16.0), fg);
                         tp.galley(pos2(r.left() + 17.0, r.top() + 223.0), text, fg);
                         if card_footer(ui, &t, r, id, h, c.cost.clone(), &c.badge, &c.button, c.tip.as_deref()) {
                             match &c.button {
@@ -1528,7 +1548,7 @@ impl RustCord {
                 Act::Faq => self.ctx.open_url(egui::OpenUrl::new_tab(FAQ_URL)),
                 Act::Video => {
                     // Discord's explainer, in the app's own video pop-up.
-                    let mut v = crate::quest_video::QuestVideo::start(&self.ctx, Id(0), "How Boosting Works".into(), VIDEO_URL.into(), 30.0, 0.0, (1920, 1080));
+                    let mut v = crate::quest_video::QuestVideo::start(&self.ctx, Id(0), crate::i18n::tr("How Boosting Works").into(), VIDEO_URL.into(), 30.0, 0.0, (1920, 1080));
                     v.report = false;
                     v.plain = true;
                     self.quest_video = Some(v);
@@ -1616,7 +1636,7 @@ impl RustCord {
     fn boosts_poll(&mut self, gid: Id) {
         if let Some(result) = self.api_take("gp:boost-toggle") {
             if let Some((sku, on)) = self.guild_pages.boosts.toggling.take() {
-                let title = self.guild_pages.boosts.data.as_ref().and_then(|d| d.powerup(&sku)).map(|p| p.title.clone()).unwrap_or_else(|| "The perk".into());
+                let title = self.guild_pages.boosts.data.as_ref().and_then(|d| d.powerup(&sku)).map(|p| p.title.clone()).unwrap_or_else(|| crate::i18n::tr("The perk").into());
                 match result {
                     Ok(_) => {
                         // What is switched on changed: ask Discord again.
@@ -1625,10 +1645,10 @@ impl RustCord {
                             self.guild_pages.boosts.modal = Some((gid, Modal::Enabled(sku)));
                         } else {
                             self.guild_pages.boosts.modal = None;
-                            self.toast(format!("{title} is disabled. Its Boosts are available again."), false);
+                            self.toast_success(crate::i18n::trf("{title} is disabled. Its Boosts are available again.", &[("title", &title)]));
                         }
                     }
-                    Err(e) => self.toast(format!("Discord didn't {} {title}: {e}", if on { "enable" } else { "disable" }), true),
+                    Err(e) => self.toast(crate::i18n::trf(if on { "Discord didn't enable {title}: {e}" } else { "Discord didn't disable {title}: {e}" }, &[("title", &title), ("e", &e)]), true),
                 }
             }
         }
@@ -1638,9 +1658,9 @@ impl RustCord {
                     self.guild_pages.boosts.modal = None;
                     self.api_take("gp:boost-slots");
                     self.api(&subs_tag(gid), Method::GET, format!("/guilds/{gid}/premium/subscriptions?include_ended=true"), None);
-                    self.toast("Boosted! Thanks for supporting this server.", false);
+                    self.toast_success(crate::i18n::tr("Boosted! Thanks for supporting this server."));
                 }
-                Err(e) => self.toast(format!("Discord didn't apply the Boost: {e}"), true),
+                Err(e) => self.toast(crate::i18n::trf("Discord didn't apply the Boost: {e}", &[("e", &e)]), true),
             }
         }
     }
@@ -1676,7 +1696,7 @@ impl RustCord {
         };
         let applying = self.api_busy("gp:boost-apply");
         let Some(data) = self.guild_pages.boosts.data.take() else { return };
-        let title_of = |sku: &str| data.powerup(sku).map(|p| p.title.clone()).unwrap_or_else(|| "This perk".into());
+        let title_of = |sku: &str| data.powerup(sku).map(|p| p.title.clone()).unwrap_or_else(|| crate::i18n::tr("This perk").into());
         let (mut close, mut go) = (false, None);
         match &modal {
             Modal::Level(n) => (close, go) = level_modal(ctx, &t, &data, &c, *n, busy),
@@ -1684,16 +1704,16 @@ impl RustCord {
             Modal::Packs => (close, go) = packs_modal(ctx, &t, &data, &c),
             Modal::Disable(sku) => {
                 let (title, cost) = (title_of(sku), data.powerup(sku).map_or(0, |p| p.cost));
-                let mut body = vec![format!("Are you sure you want to disable {title}?")];
+                let mut body = vec![crate::i18n::trf("Are you sure you want to disable {title}?", &[("title", &title)])];
                 if sku == SKU_SERVER_TAG {
-                    body.push(format!("If you choose to disable this perk, {title} will be removed from all members."));
+                    body.push(crate::i18n::trf("If you choose to disable this perk, {title} will be removed from all members.", &[("title", &title)]));
                 } else if SKU_BADGE_PACKS.contains(&sku.as_str()) {
                     body.push("If this perk is disabled, your Server Tag will be reset to a default badge.".into());
                 } else if sku == SKU_INVITE_LINK {
                     body.push("You will immediately lose access to your Custom Invite Link, but the URL will be reserved for you for 30 days.".into());
                 }
-                body.push(format!("Get {} back.", cost_text(cost, false)));
-                let (pressed, dismissed) = dialog(ctx, &t, "boost_disable", &format!("Disable {title}?"), &body, &[("Cancel", Look::Quiet, true), ("Disable Perk", Look::Danger, !busy)]);
+                body.push(crate::i18n::trf("Get {cost} back.", &[("cost", &cost_text(cost, false))]));
+                let (pressed, dismissed) = dialog(ctx, &t, "boost_disable", &crate::i18n::trf("Disable {title}?", &[("title", &title)]), &body, &[("Cancel", Look::Quiet, true), ("Disable Perk", Look::Danger, !busy)]);
                 match pressed {
                     Some(1) => go = Some(Go::Disable(sku.clone())),
                     Some(_) => go = Some(Go::Open(Modal::Perk(sku.clone()))),
@@ -1704,12 +1724,12 @@ impl RustCord {
                 let title = title_of(sku);
                 let level = data.powerup(sku).is_some_and(|p| p.level);
                 let body = if level {
-                    vec![format!("Congrats! Your server now has full access to all of the {title} perks.")]
+                    vec![crate::i18n::trf("Congrats! Your server now has full access to all of the {title} perks.", &[("title", &title)])]
                 } else {
-                    vec![format!("In your server, go to Server Settings to start customizing {title}")]
+                    vec![crate::i18n::trf("In your server, go to Server Settings to start customizing {title}", &[("title", &title)])]
                 };
                 let buttons: &[(&str, Look, bool)] = if level { &[("Close", Look::Primary, true)] } else { &[("Close", Look::Quiet, true), ("Configure", Look::Primary, true)] };
-                let heading = if level { format!("You've reached {title}") } else { format!("{title} enabled!") };
+                let heading = if level { crate::i18n::trf("You've reached {title}", &[("title", &title)]) } else { crate::i18n::trf("{title} enabled!", &[("title", &title)]) };
                 let (pressed, dismissed) = dialog(ctx, &t, "boost_enabled", &heading, &body, buttons);
                 match pressed {
                     Some(1) => go = Some(Go::Configure(sku.clone())),
@@ -1720,12 +1740,12 @@ impl RustCord {
             Modal::NeedBoosts(sku) => {
                 let (title, cost) = (title_of(sku), data.powerup(sku).map_or(0, |p| p.cost));
                 let missing = cost.saturating_sub(c.available);
-                let body = vec![format!(
-                    "{title} costs {} and this server has {} available. It needs {missing} more Boost{} before {title} can be enabled.",
-                    cost_text(cost, false),
-                    c.available,
-                    if missing == 1 { "" } else { "s" }
-                )];
+                let template = if missing == 1 {
+                    "{title} costs {cost} and this server has {available} available. It needs {missing} more Boost before {title} can be enabled."
+                } else {
+                    "{title} costs {cost} and this server has {available} available. It needs {missing} more Boosts before {title} can be enabled."
+                };
+                let body = vec![crate::i18n::trf(template, &[("title", &title), ("cost", &cost_text(cost, false)), ("available", &c.available), ("missing", &missing)])];
                 let (pressed, dismissed) = dialog(ctx, &t, "boost_need", "Not enough Boosts", &body, &[("Cancel", Look::Quiet, true), ("Boost This Server", Look::Primary, true)]);
                 match pressed {
                     Some(1) => go = Some(Go::BoostDialog),
@@ -1739,7 +1759,7 @@ impl RustCord {
                     close = dismissed || pressed.is_some();
                 }
                 Some(Err(e)) => {
-                    let (pressed, dismissed) = dialog(ctx, &t, "boost_apply", "Boost This Server", &[format!("Couldn't look up your Boosts: {e}")], &[("Close", Look::Quiet, true)]);
+                    let (pressed, dismissed) = dialog(ctx, &t, "boost_apply", "Boost This Server", &[crate::i18n::trf("Couldn't look up your Boosts: {e}", &[("e", e)])], &[("Close", Look::Quiet, true)]);
                     close = dismissed || pressed.is_some();
                 }
                 Some(Ok(ids)) if ids.is_empty() => {
@@ -1757,10 +1777,10 @@ impl RustCord {
                 Some(Ok(ids)) => {
                     let n = ids.len();
                     let body = vec![
-                        format!("You have {n} unused Boost{}. Boosting {} uses one of them.", if n == 1 { "" } else { "s" }, c.name),
+                        crate::i18n::trf(if n == 1 { "You have {n} unused Boost. Boosting {name} uses one of them." } else { "You have {n} unused Boosts. Boosting {name} uses one of them." }, &[("n", &n), ("name", &c.name)]),
                         "A Boost can't be moved to another server for 7 days after it's applied.".to_string(),
                     ];
-                    let (pressed, dismissed) = dialog(ctx, &t, "boost_apply", &format!("Boost {}?", c.name), &body, &[("Cancel", Look::Quiet, true), ("Boost", Look::Primary, !applying)]);
+                    let (pressed, dismissed) = dialog(ctx, &t, "boost_apply", &crate::i18n::trf("Boost {name}?", &[("name", &c.name)]), &body, &[("Cancel", Look::Quiet, true), ("Boost", Look::Primary, !applying)]);
                     match pressed {
                         Some(1) => go = Some(Go::Apply(ids[0].clone())),
                         Some(_) => close = true,
@@ -1863,7 +1883,7 @@ fn purple_glow(p: &egui::Painter, head: Rect) {
 fn text_button(ui: &Ui, t: &Theme, rect: Rect, id: egui::Id, look: Look, label: &str, enabled: bool) -> egui::Response {
     let resp = button_bg(ui, t, rect, id, look, 1.0, enabled);
     let fg = if look == Look::Quiet { t.text_normal } else { Color32::WHITE };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, medium(16.0), fade(fg, if enabled { 1.0 } else { 0.5 }));
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), medium(16.0), fade(fg, if enabled { 1.0 } else { 0.5 }));
     resp
 }
 
@@ -1877,7 +1897,7 @@ fn dialog(ctx: &egui::Context, t: &Theme, id: &str, title: &str, body: &[String]
         let body_h: f32 = texts.iter().map(|g| g.size().y).sum::<f32>() + 8.0 * texts.len().saturating_sub(1) as f32;
         let (r, _) = ui.allocate_exact_size(vec2(w, 24.0 + 24.0 + 12.0 + body_h + 24.0 + 40.0 + 24.0), Sense::hover());
         let tp = ui.painter_at(Rect::from_min_max(r.min, pos2(r.right() - 56.0, r.bottom())));
-        line(&tp, pos2(r.left() + 24.0, r.top() + 24.0), 24.0, title, strong(20.0), t.header_primary);
+        line(&tp, pos2(r.left() + 24.0, r.top() + 24.0), 24.0, title, bold_font(20.0), t.header_primary);
         close |= close_x(ui, t, Rect::from_min_size(pos2(r.right() - 16.0 - 32.0, r.top() + 20.0), vec2(32.0, 32.0)), egui::Id::new((id, "x")));
         let mut y = r.top() + 60.0;
         for g in texts {
@@ -1903,7 +1923,7 @@ fn dialog(ctx: &egui::Context, t: &Theme, id: &str, title: &str, body: &[String]
 fn level_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, n: usize, busy: bool) -> (bool, Option<Go>) {
     let (mut close, mut go) = (false, None);
     let level = d.levels.get(n);
-    let title = level.map(|p| p.title.clone()).unwrap_or_else(|| format!("Level {}", n + 1));
+    let title = level.map(|p| p.title.clone()).unwrap_or_else(|| crate::i18n::trf("Level {n}", &[("n", &(n + 1))]));
     // A level costs its own Boosts and those of the levels under it.
     let cost: u32 = if d.levels.is_empty() { LEVEL_COST.iter().take(n + 1).sum() } else { d.levels.iter().take(n + 1).map(|p| p.cost).sum() };
     let status = level.map_or(Status::Inactive, |p| d.status(p, c.tier, c.tier_override).0);
@@ -1922,7 +1942,7 @@ fn level_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, n: 
         egui::Image::new(level_gem(n)).show_loading_spinner(false).paint_at(ui, Rect::from_center_size(pos2(r.center().x, r.top() + 123.0), vec2(128.0, 128.0)));
         close |= close_x(ui, t, Rect::from_min_size(pos2(r.right() - 9.0 - 38.0, r.top() + 8.0), vec2(38.0, 38.0)), egui::Id::new("boost_perks_close"));
         let p = ui.painter();
-        p.text(pos2(r.center().x, r.top() + 250.0), Align2::CENTER_CENTER, &title, strong(24.0), t.header_primary);
+        p.text(pos2(r.center().x, r.top() + 250.0), Align2::CENTER_CENTER, crate::i18n::tr(&title), bold_font(24.0), t.header_primary);
         let cost = cost_text(cost, false);
         let cw = width(ui, &cost, FontId::proportional(16.0));
         let x0 = r.center().x - (22.0 + cw) / 2.0;
@@ -1945,7 +1965,7 @@ fn level_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, n: 
             let resp = button_bg(ui, t, b, egui::Id::new("boost_perks_enable"), Look::Primary, 1.0, ok);
             enable_label(ui, b, "Enable", "gem", p.cost, fade(Color32::WHITE, if ok { 1.0 } else { 0.5 }));
             let resp = match &missing {
-                Some(m) => resp.on_hover_text(format!("You need to activate {m} first.")),
+                Some(m) => resp.on_hover_text(crate::i18n::trf("You need to activate {title} first.", &[("title", m)])),
                 None => resp,
             };
             if resp.clicked() {
@@ -1977,7 +1997,7 @@ fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku:
         let right = Rect::from_min_max(pos2(left.right(), r.top()), r.max);
         ui.painter().rect_filled(right, Rounding { ne: 11.0, se: 11.0, ..Rounding::ZERO }, t.bg_primary);
         let desc = (!perk.description.is_empty() && perk.description != perk.title).then(|| wrapped(ui, &perk.description, FontId::proportional(16.0), t.text_normal, 286.0, 20.0, false));
-        let name = wrapped(ui, &perk.title, strong(24.0), t.header_primary, 286.0, 32.0, false);
+        let name = wrapped(ui, &perk.title, bold_font(24.0), t.header_primary, 286.0, 32.0, false);
         let name_h = name.size().y.max(32.0);
         let content_h = 32.0 + name_h + desc.as_ref().map_or(0.0, |g| 4.0 + g.size().y) + if manage { 24.0 + 40.0 } else { 0.0 } + 32.0;
         let art = Rect::from_min_max(left.min, pos2(left.right(), left.bottom() - content_h));
@@ -2000,7 +2020,7 @@ fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku:
                 let resp = button_bg(ui, t, row, egui::Id::new("boost_perk_enable"), Look::Primary, 1.0, ok);
                 enable_label(ui, row, "Enable", "gem", perk.cost, fade(Color32::WHITE, if ok { 1.0 } else { 0.5 }));
                 let resp = match &missing {
-                    Some(m) => resp.on_hover_text(format!("You need to activate {m} first.")),
+                    Some(m) => resp.on_hover_text(crate::i18n::trf("You need to activate {title} first.", &[("title", m)])),
                     None => resp,
                 };
                 if resp.clicked() {
@@ -2017,7 +2037,7 @@ fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku:
                 let x = off.center().x - (18.0 + 4.0 + cw) / 2.0;
                 paint_icon(ui, "gem-slash", pos2(x, off.center().y - 9.0), 18.0, fg);
                 ui.painter().text(pos2(x + 22.0, off.center().y), Align2::LEFT_CENTER, &cost, medium(16.0), fg);
-                let tip = if status == Status::Level { "Can't Disable: Included in Level 3".to_string() } else { format!("Disable Perk. Get {} back.", cost_text(perk.cost, false)) };
+                let tip = if status == Status::Level { crate::i18n::tr("Can't Disable: Included in Level 3").to_string() } else { crate::i18n::trf("Disable Perk. Get {cost} back.", &[("cost", &cost_text(perk.cost, false))]) };
                 if resp.on_hover_text(tip).clicked() {
                     go = Some(Go::AskDisable(perk.sku.clone()));
                 }
@@ -2041,11 +2061,11 @@ fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku:
         let tx = av.right() + 12.0;
         let mp = ui.painter_at(m.shrink(8.0));
         let name_color = if sku == SKU_ROLE_STYLES { Color32::from_rgb(158, 107, 255) } else { t.header_primary };
-        let nr = line(&mp, pos2(tx, m.top() + 13.0), 20.0, my_name, strong(16.0), name_color);
+        let nr = line(&mp, pos2(tx, m.top() + 13.0), 20.0, my_name, bold_font(16.0), name_color);
         if sku == SKU_SERVER_TAG || pack {
             // The server's tag next to your name (its initials stand in for the badge).
             let tag: String = c.name.chars().filter(|ch| ch.is_alphanumeric()).take(4).collect::<String>().to_uppercase();
-            let g = mp.layout_no_wrap(tag, strong(12.0), t.text_normal);
+            let g = mp.layout_no_wrap(tag, bold_font(12.0), t.text_normal);
             let chip = Rect::from_min_size(pos2(nr.right() + 4.0, m.top() + 15.0), vec2(g.size().x + 8.0, 16.0));
             mp.rect_filled(chip, 4.0, modc(0.2));
             mp.galley(pos2(chip.left() + 4.0, chip.center().y - g.size().y / 2.0), g, t.text_normal);
@@ -2067,7 +2087,7 @@ fn packs_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx) -> 
     let dim = modal_frame(ctx, t, "boost_packs", w, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(w, 100.0 + rows * 206.0 - 4.0 + 16.0 + foot), Sense::hover());
         let p = ui.painter();
-        line(p, pos2(r.left() + 24.0, r.top() + 24.0), 24.0, "Server Tag Badge Packs", strong(20.0), t.header_primary);
+        line(p, pos2(r.left() + 24.0, r.top() + 24.0), 24.0, "Server Tag Badge Packs", bold_font(20.0), t.header_primary);
         line(p, pos2(r.left() + 24.0, r.top() + 56.0), 20.0, "Make your Server Tag stand out with exclusive icons.", FontId::proportional(16.0), t.interactive_normal);
         close |= close_x(ui, t, Rect::from_min_size(pos2(r.right() - 8.0 - 40.0, r.top() + 8.0), vec2(40.0, 40.0)), egui::Id::new("boost_packs_close"));
         for (i, pack) in packs.iter().enumerate() {
@@ -2086,7 +2106,7 @@ fn packs_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx) -> 
             line(&tp, pos2(cell.left() + 8.0, cell.top() + 156.0), 18.0, &pack.title, medium(14.0), t.interactive_normal);
             if d.status(pack, c.tier, c.tier_override).0 != Status::Inactive {
                 paint_icon(ui, "check", pos2(cell.left() + 8.0, cell.top() + 177.0), 16.0, POSITIVE);
-                line(&tp, pos2(cell.left() + 30.0, cell.top() + 176.0), 18.0, "Enabled", strong(14.0), t.tint_text(POSITIVE_TEXT));
+                line(&tp, pos2(cell.left() + 30.0, cell.top() + 176.0), 18.0, "Enabled", bold_font(14.0), t.tint_text(POSITIVE_TEXT));
             } else {
                 paint_icon(ui, "gem", pos2(cell.left() + 8.0, cell.top() + 176.0), 18.0, PINK);
                 line(&tp, pos2(cell.left() + 30.0, cell.top() + 176.0), 18.0, &cost_text(pack.cost, false), medium(14.0), t.interactive_normal);
@@ -2101,7 +2121,7 @@ fn packs_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx) -> 
                 if text_button(ui, t, b, egui::Id::new("boost_packs_tag"), Look::Quiet, "Edit Server Tag", true).clicked() {
                     go = Some(Go::Configure(SKU_SERVER_TAG.to_string()));
                 }
-            } else if text_button(ui, t, b, egui::Id::new("boost_packs_tag"), Look::Primary, "View Server Tag", true).on_hover_text("The Server Tag perk is required to unlock Badge Packs.").clicked() {
+            } else if text_button(ui, t, b, egui::Id::new("boost_packs_tag"), Look::Primary, "View Server Tag", true).on_hover_text(crate::i18n::tr("The Server Tag perk is required to unlock Badge Packs.")).clicked() {
                 go = Some(Go::Open(Modal::Perk(SKU_SERVER_TAG.to_string())));
             }
         }

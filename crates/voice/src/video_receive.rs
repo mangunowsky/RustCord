@@ -129,6 +129,8 @@ pub(crate) struct Encoded {
     pub user: u64,
     pub data: Vec<u8>,
     pub keyframe: bool,
+    /// Quarter turns clockwise to show the picture upright.
+    pub rotation: u8,
 }
 
 enum Decode {
@@ -299,6 +301,8 @@ struct Source {
     /// Forward original-sequence progress; duplicates/old RTX must not steal recovery.
     activity: Option<(u16, Instant)>,
     last_pli: Option<Instant>,
+    /// The camera's latest orientation and the sequence number that carried it.
+    rotation: Option<(u16, u8)>,
 }
 
 #[derive(Default)]
@@ -307,24 +311,32 @@ pub(crate) struct Receivers {
     rtx: Vec<(u32, u32)>,
     /// Users whose decoder lost a reference picture; only a keyframe restarts their video.
     awaiting_keyframe: Vec<u64>,
-    /// Depacketizer outcomes since the last `take_stats` (tests only).
+    /// Users asked for a fresh keyframe while their reference chain is still intact (video
+    /// went quiet with nothing lost): their pictures keep being decoded meanwhile.
+    refresh: Vec<u64>,
+    /// Depacketizer outcomes since the last `take_stats`.
     stats: ReceiveStats,
 }
 
 #[derive(Clone, Copy, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ReceiveStats {
     pub unknown_ssrc: u64,
     pub incomplete: u64,
     pub complete: u64,
     pub repaired: u64,
     pub padding_packets: u64,
+    /// Packets given up on (their picture was incomplete), and repairs that came after.
+    pub lost_packets: u64,
+    pub late_repairs: u64,
+    /// Complete predicted pictures refused while a keyframe was owed.
+    pub refused: u64,
 }
 /// One complete encrypted access unit, retaining its source's 90 kHz RTP clock.
 pub(crate) struct Received {
     pub user: u64,
     pub source: u32,
     pub timestamp: u32,
+    pub rotation: u8,
     pub data: Vec<u8>,
 }
 impl Receivers {
@@ -360,6 +372,7 @@ impl Receivers {
             .retain(|(_, media)| self.sources.iter().any(|(ssrc, _, _)| ssrc == media));
         if !self.sources.iter().any(|(_, owner, _)| *owner == user) {
             self.awaiting_keyframe.retain(|u| *u != user);
+            self.refresh.retain(|u| *u != user);
         }
     }
     pub fn announce_rtx(&mut self, media: u32, rtx: u32) -> Result<(), &'static str> {
@@ -399,6 +412,12 @@ impl Receivers {
             self.awaiting_keyframe.push(user);
         }
     }
+    /// No keyframe is owed for `user` any more: their camera isn't decoded
+    /// (hidden on this screen). Shown again, the decoder asks anew.
+    pub fn forget_keyframe(&mut self, user: u64) {
+        self.awaiting_keyframe.retain(|u| *u != user);
+        self.refresh.retain(|u| *u != user);
+    }
     /// Adopt decoder-side losses so a keyframe gets requested for them too.
     pub fn absorb(&mut self, lost: &Lost) {
         if let Ok(mut lost) = lost.try_lock() {
@@ -410,7 +429,8 @@ impl Receivers {
     /// Recover the source actually receiving media, falling back to announcement order
     /// before the first packet. Announced but idle simulcast layers need no refresh.
     pub fn keyframe_requests(&self) -> impl Iterator<Item = u32> + '_ {
-        self.awaiting_keyframe.iter().filter_map(|user| {
+        let refresh = self.refresh.iter().filter(|user| !self.awaiting_keyframe.contains(user));
+        self.awaiting_keyframe.iter().chain(refresh).filter_map(|user| {
             self.sources
                 .iter()
                 .filter(|(_, u, _)| u == user)
@@ -422,6 +442,8 @@ impl Receivers {
     /// ticks cannot postpone a fresh loss; retries remain capped at one per second.
     pub fn take_keyframe_requests(&mut self, now: Instant) -> Vec<u32> {
         let pending: Vec<_> = self.keyframe_requests().collect();
+        // A refresh is asked for once; the stall watch asks again while video stays quiet.
+        self.refresh.clear();
         pending
             .into_iter()
             .filter(|ssrc| {
@@ -450,6 +472,13 @@ impl Receivers {
     pub fn has_sources(&self) -> bool {
         !self.sources.is_empty()
     }
+    pub fn media_sources(&self) -> impl Iterator<Item = u32> + '_ {
+        self.sources.iter().map(|(ssrc, _, _)| *ssrc)
+    }
+    /// The video SSRCs announced for `user`.
+    pub fn sources_of(&self, user: u64) -> impl Iterator<Item = u32> + '_ {
+        self.sources.iter().filter(move |(_, u, _)| *u == user).map(|(ssrc, _, _)| *ssrc)
+    }
     pub fn has_source(&self, ssrc: u32) -> bool {
         self.sources.iter().any(|(known, _, _)| *known == ssrc)
     }
@@ -459,15 +488,27 @@ impl Receivers {
             .find(|(known, _, _)| *known == ssrc)
             .map(|(_, user, _)| *user)
     }
-    /// Ask every announced sender for a keyframe. Used when video stops without the
-    /// depacketizer seeing loss, which no per-picture signal would ever reveal.
+    /// Every announced sender owes a keyframe and later predictions are refused until
+    /// it comes: what was queued for decoding was thrown away.
     pub fn require_all_keyframes(&mut self) {
         for index in 0..self.sources.len() {
             self.require_keyframe(self.sources[index].1);
         }
     }
+    /// Ask every announced sender for a keyframe without refusing the pictures that keep
+    /// arriving. Used when video stops without the depacketizer seeing loss, which no
+    /// per-picture signal would ever reveal. Refusing them here (as RustCord did until
+    /// 0.4.50) re-armed the wait while a requested keyframe sat in playout, so every
+    /// picture after it was dropped and video ran at one keyframe a second.
+    pub fn request_refresh_all(&mut self) {
+        for index in 0..self.sources.len() {
+            let user = self.sources[index].1;
+            if !self.refresh.contains(&user) {
+                self.refresh.push(user);
+            }
+        }
+    }
     /// Drains the depacketizer counters.
-    #[cfg(test)]
     pub fn take_stats(&mut self) -> ReceiveStats {
         std::mem::take(&mut self.stats)
     }
@@ -476,9 +517,23 @@ impl Receivers {
     pub fn accept(&mut self, user: u64, keyframe: bool) -> bool {
         if keyframe {
             self.awaiting_keyframe.retain(|u| *u != user);
+            self.refresh.retain(|u| *u != user);
             return true;
         }
-        !self.awaiting_keyframe.contains(&user)
+        let refused = self.awaiting_keyframe.contains(&user);
+        self.stats.refused += u64::from(refused);
+        !refused
+    }
+    /// Remember a packet's orientation extension; call before queuing that packet.
+    /// Senders only repeat it on keyframes and changes, so it holds until the next one.
+    pub fn orient(&mut self, ssrc: u32, sequence: u16, rotation: Option<u8>) {
+        let Some(rotation) = rotation else { return };
+        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) else { return };
+        let newer = |last: u16| sequence.wrapping_sub(last) < 32768;
+        // A repaired packet older than the last change must not undo it.
+        if source.rotation.is_none_or(|(at, _)| newer(at)) || source.activity.is_none_or(|(last, _)| newer(last)) {
+            source.rotation = Some((sequence, rotation));
+        }
     }
     /// Queue RTP and return the first ready access unit. Call `pop` afterwards: filling
     /// one hole can release several pictures, including later RTP timestamps.
@@ -574,7 +629,10 @@ impl Receivers {
             }
             let lost = std::mem::take(&mut source.assembler.lost);
             let timestamp = source.assembler.timestamp;
+            let rotation = source.rotation.map_or(0, |(_, rotation)| rotation);
             self.stats.repaired += std::mem::take(&mut source.window.repaired);
+            self.stats.lost_packets += std::mem::take(&mut source.window.expired_packets);
+            self.stats.late_repairs += std::mem::take(&mut source.window.late_packets);
             self.stats.incomplete += u64::from(lost);
             self.stats.complete += u64::from(frame.is_some());
             if lost {
@@ -585,6 +643,7 @@ impl Receivers {
                     user,
                     source: ssrc,
                     timestamp,
+                    rotation,
                     data: frame,
                 });
             }
@@ -1038,6 +1097,8 @@ fn decode_loop(
     let mut broken: Vec<u64> = Vec::new();
     let mut publisher = Publisher::new(sink.clone());
     let mut columns = Vec::new();
+    // The picture before it is turned; unused while cameras are upright.
+    let mut upright = Vec::new();
     let mut shown_at: Option<Instant> = None;
     while let Ok(message) = receive.recv() {
         active.retain(|user, lifetime| {
@@ -1095,10 +1156,24 @@ fn decode_loop(
             if !show || !lifetime.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let (width, height) = output_size(planes.width, planes.height);
+            // Sideways pictures are bounded by their width as shown.
+            let sideways = frame.rotation % 2 == 1;
+            let (width, height) = if sideways {
+                let (shown_width, shown_height) = output_size(planes.height, planes.width);
+                (shown_height, shown_width)
+            } else {
+                output_size(planes.width, planes.height)
+            };
+            let (shown_width, shown_height) = if sideways { (height, width) } else { (width, height) };
             let mut converted = Ok(());
-            publisher.publish(width, height, |out| {
-                converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, out);
+            publisher.publish(shown_width, shown_height, |out| {
+                if frame.rotation == 0 {
+                    converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, out);
+                    return;
+                }
+                upright.resize(out.len(), 0);
+                converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, &mut upright);
+                crate::video_rgba::rotate(&upright, width, height, frame.rotation, out);
             })?;
             shown_at = Some(Instant::now());
             converted
@@ -1198,6 +1273,32 @@ mod tests {
             sequence = sequence.wrapping_add(1);
         }
         assert!(huge.push(sequence, 1, true, &chunk).is_none());
+    }
+
+    #[test]
+    fn a_stall_refresh_asks_for_a_keyframe_but_keeps_decoding_predictions() {
+        let mut receivers = Receivers::default();
+        receivers.announce(7, 700).unwrap();
+        assert!(receivers.accept(7, true));
+        let now = Instant::now();
+        // The stall watch asks on every tick; the sender hears it at most once a second.
+        receivers.request_refresh_all();
+        receivers.request_refresh_all();
+        assert_eq!(receivers.take_keyframe_requests(now), vec![700]);
+        receivers.request_refresh_all();
+        assert!(receivers.take_keyframe_requests(now + Duration::from_millis(20)).is_empty());
+        // Pictures that arrive meanwhile are still decodable: the chain isn't broken.
+        assert!(!receivers.awaiting());
+        assert!(receivers.accept(7, false));
+        // The keyframe ends the refresh; nothing more is asked.
+        receivers.request_refresh_all();
+        assert!(receivers.accept(7, true));
+        assert!(receivers.take_keyframe_requests(now + Duration::from_secs(2)).is_empty());
+        // A real loss still refuses predictions until the keyframe.
+        receivers.require_keyframe(7);
+        receivers.request_refresh_all();
+        assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![700]);
+        assert!(!receivers.accept(7, false));
     }
 
     #[test]
@@ -1499,6 +1600,7 @@ mod tests {
                         user: 1,
                         data: data.clone(),
                         keyframe: true,
+                        rotation: 0,
                     },
                 )
                 .unwrap()
@@ -1523,6 +1625,7 @@ mod tests {
                     user: 2,
                     data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
                     keyframe: true,
+                    rotation: 0,
                 },
             )
             .unwrap()
@@ -1541,6 +1644,41 @@ mod tests {
         let (header, body) = pli(7, 100);
         assert_eq!(header, [0x81, 206, 0, 2, 0, 0, 0, 7]);
         assert_eq!(body, 100u32.to_be_bytes());
+    }
+
+    #[test]
+    fn each_source_remembers_its_latest_orientation() {
+        let mut receivers = Receivers::default();
+        receivers.announce(7, 700).unwrap();
+        receivers.announce(8, 800).unwrap();
+        let mut send = |ssrc, sequence: u16, rotation| {
+            receivers.orient(ssrc, sequence, rotation);
+            receivers.push_timed(ssrc, sequence, u32::from(sequence), true, &[0x65, 1]).unwrap().rotation
+        };
+        assert_eq!(send(700, 1, None), 0);
+        assert_eq!(send(700, 2, Some(1)), 1);
+        // Packets without the extension keep it, and it is one source's alone.
+        assert_eq!(send(700, 3, None), 1);
+        assert_eq!(send(800, 1, None), 0);
+        assert_eq!(send(700, 4, Some(0)), 0);
+        // A late packet from before the last change does not undo it.
+        receivers.orient(700, 2, Some(1));
+        receivers.orient(700, 5, None);
+        assert_eq!(receivers.push_timed(700, 5, 5, true, &[0x65, 1]).unwrap().rotation, 0);
+    }
+
+    #[test]
+    fn decoder_turns_pictures_the_way_the_camera_is_held() {
+        let sink = Output::new(|| {});
+        let (queue, _lost) = spawn_decoder(sink.clone()).unwrap();
+        let data = keyframe(64, 48);
+        for (rotation, size) in [(1, (48, 64)), (2, (64, 48)), (3, (48, 64)), (0, (64, 48))] {
+            assert!(offer(&queue, Encoded { user: 1, data: data.clone(), keyframe: true, rotation }).unwrap());
+            sync(&queue);
+            let frame = sink.latest().unwrap();
+            assert_eq!((frame.width, frame.height), size, "{rotation} quarter turns");
+            assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+        }
     }
 
     #[test]
@@ -1591,6 +1729,7 @@ mod tests {
                         user: 3,
                         data: data.clone(),
                         keyframe: is_keyframe(data),
+                        rotation: 0,
                     },
                     permit,
                     Instant::now() - waited,
