@@ -17,9 +17,99 @@ const ZWJ_KEEPS_VS: &[u32] = &[
 static MISSING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 static ANY_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Note that an image URL doesn't exist (only Twemoji ones are kept).
+/// Whose pictures emoji are drawn with (Settings → Appearance → Emoji Style):
+/// Discord's (Twemoji), or another company's, from the same CDN. Only for you:
+/// what is sent is the emoji itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum Style {
+    #[default]
+    Discord,
+    Apple,
+    Google,
+    Microsoft,
+    Facebook,
+}
+
+impl Style {
+    pub const ALL: [(Style, &'static str); 5] = [(Style::Discord, "Discord"), (Style::Apple, "Apple"), (Style::Google, "Google"), (Style::Microsoft, "Microsoft"), (Style::Facebook, "Facebook")];
+
+    /// Where its pictures are, and what their names end in.
+    fn pictures(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Style::Discord => return None,
+            Style::Apple => ("https://cdn.jsdelivr.net/npm/emoji-datasource-apple@16.0.0/img/apple/64/", "png"),
+            Style::Google => ("https://cdn.jsdelivr.net/npm/emoji-datasource-google@16.0.0/img/google/64/", "png"),
+            Style::Microsoft => ("https://cdn.jsdelivr.net/npm/@lobehub/fluent-emoji-3d@1.1.0/assets/", "webp"),
+            Style::Facebook => ("https://cdn.jsdelivr.net/npm/emoji-datasource-facebook@16.0.0/img/facebook/64/", "png"),
+        })
+    }
+}
+
+static STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn style() -> Style {
+    let now = STYLE.load(std::sync::atomic::Ordering::Relaxed);
+    Style::ALL.iter().map(|(s, _)| *s).find(|s| *s as u8 == now).unwrap_or_default()
+}
+
+/// Draws every emoji with `style`'s pictures from now on.
+pub fn set_style(style: Style) {
+    if STYLE.swap(style as u8, std::sync::atomic::Ordering::Relaxed) == style as u8 {
+        return;
+    }
+    if let Ok(mut g) = TEXT_EMOJI.lock() {
+        *g = None;
+    }
+    eframe::egui::epaint::emoji::pictures_changed();
+}
+
+/// Characters that are an emoji only with U+FE0F after them. The other sets'
+/// file names have it there (Unicode's fully-qualified spelling), Twemoji's don't.
+const NEEDS_VS: &[std::ops::RangeInclusive<u32>] = &[
+    0x23..=0x23, 0x2A..=0x2A, 0x30..=0x39, 0xA9..=0xA9, 0xAE..=0xAE, 0x203C..=0x203C, 0x2049..=0x2049, 0x2122..=0x2122, 0x2139..=0x2139, 0x2194..=0x2199,
+    0x21A9..=0x21AA, 0x2328..=0x2328, 0x23CF..=0x23CF, 0x23ED..=0x23EF, 0x23F1..=0x23F2, 0x23F8..=0x23FA, 0x24C2..=0x24C2, 0x25AA..=0x25AB, 0x25B6..=0x25B6,
+    0x25C0..=0x25C0, 0x25FB..=0x25FC, 0x2600..=0x2604, 0x260E..=0x260E, 0x2611..=0x2611, 0x2618..=0x2618, 0x261D..=0x261D, 0x2620..=0x2620, 0x2622..=0x2623,
+    0x2626..=0x2626, 0x262A..=0x262A, 0x262E..=0x262F, 0x2638..=0x263A, 0x2640..=0x2640, 0x2642..=0x2642, 0x265F..=0x2660, 0x2663..=0x2663, 0x2665..=0x2666,
+    0x2668..=0x2668, 0x267B..=0x267B, 0x267E..=0x267E, 0x2692..=0x2692, 0x2694..=0x2697, 0x2699..=0x2699, 0x269B..=0x269C, 0x26A0..=0x26A0, 0x26A7..=0x26A7,
+    0x26B0..=0x26B1, 0x26C8..=0x26C8, 0x26CF..=0x26CF, 0x26D1..=0x26D1, 0x26D3..=0x26D3, 0x26E9..=0x26E9, 0x26F0..=0x26F1, 0x26F4..=0x26F4, 0x26F7..=0x26F9,
+    0x2702..=0x2702, 0x2708..=0x2709, 0x270C..=0x270D, 0x270F..=0x270F, 0x2712..=0x2712, 0x2714..=0x2714, 0x2716..=0x2716, 0x271D..=0x271D, 0x2721..=0x2721,
+    0x2733..=0x2734, 0x2744..=0x2744, 0x2747..=0x2747, 0x2763..=0x2764, 0x27A1..=0x27A1, 0x2934..=0x2935, 0x2B05..=0x2B07, 0x3030..=0x3030, 0x303D..=0x303D,
+    0x3297..=0x3297, 0x3299..=0x3299, 0x1F170..=0x1F171, 0x1F17E..=0x1F17F, 0x1F202..=0x1F202, 0x1F237..=0x1F237, 0x1F321..=0x1F321, 0x1F324..=0x1F32C,
+    0x1F336..=0x1F336, 0x1F37D..=0x1F37D, 0x1F396..=0x1F397, 0x1F399..=0x1F39B, 0x1F39E..=0x1F39F, 0x1F3CB..=0x1F3CE, 0x1F3D4..=0x1F3DF, 0x1F3F3..=0x1F3F3,
+    0x1F3F5..=0x1F3F5, 0x1F3F7..=0x1F3F7, 0x1F43F..=0x1F43F, 0x1F441..=0x1F441, 0x1F4FD..=0x1F4FD, 0x1F549..=0x1F54A, 0x1F56F..=0x1F570, 0x1F573..=0x1F579,
+    0x1F587..=0x1F587, 0x1F58A..=0x1F58D, 0x1F590..=0x1F590, 0x1F5A5..=0x1F5A5, 0x1F5A8..=0x1F5A8, 0x1F5B1..=0x1F5B2, 0x1F5BC..=0x1F5BC, 0x1F5C2..=0x1F5C4,
+    0x1F5D1..=0x1F5D3, 0x1F5DC..=0x1F5DE, 0x1F5E1..=0x1F5E1, 0x1F5E3..=0x1F5E3, 0x1F5E8..=0x1F5E8, 0x1F5EF..=0x1F5EF, 0x1F5F3..=0x1F5F3, 0x1F5FA..=0x1F5FA,
+    0x1F6CB..=0x1F6CB, 0x1F6CD..=0x1F6CF, 0x1F6E0..=0x1F6E5, 0x1F6E9..=0x1F6E9, 0x1F6F0..=0x1F6F0, 0x1F6F3..=0x1F6F3,
+];
+
+/// `style`'s picture for an emoji sequence, however it was typed; None for
+/// Discord's own, and for flags in Microsoft's (it draws none).
+fn styled_url(style: Style, seq: &str) -> Option<String> {
+    let (folder, ending) = style.pictures()?;
+    let cps: Vec<u32> = seq.chars().map(|c| c as u32).filter(|c| !matches!(c, 0xFE0F | 0xFE0E)).collect();
+    let flag = matches!(cps.first(), Some(0x1F1E6..=0x1F1FF)) || cps.iter().any(|c| (0xE0020..=0xE007F).contains(c));
+    if flag && style == Style::Microsoft {
+        return None;
+    }
+    let mut code: Vec<String> = Vec::with_capacity(cps.len() + 2);
+    for (i, c) in cps.iter().enumerate() {
+        code.push(format!("{c:04x}"));
+        let toned = cps.get(i + 1).is_some_and(|n| (0x1F3FB..=0x1F3FF).contains(n));
+        if !toned && NEEDS_VS.iter().any(|r| r.contains(c)) {
+            code.push("fe0f".into());
+        }
+    }
+    Some(format!("{folder}{}.{ending}", code.join("-")))
+}
+
+fn is_missing(url: &str) -> bool {
+    ANY_MISSING.load(std::sync::atomic::Ordering::Relaxed) && MISSING.lock().is_ok_and(|m| m.as_ref().is_some_and(|m| m.contains(url)))
+}
+
+/// Note that an image URL doesn't exist (only the emoji's are kept).
 pub fn mark_missing(url: &str) {
-    if !url.starts_with(TWEMOJI_BASE) {
+    if !url.starts_with(TWEMOJI_BASE) && !Style::ALL.iter().filter_map(|(s, _)| s.pictures()).any(|(folder, _)| url.starts_with(folder)) {
         return;
     }
     if let Ok(mut m) = MISSING.lock() {
@@ -93,14 +183,23 @@ pub fn install_text_emoji(ctx: &eframe::egui::Context) {
 /// ones still on screen alive in the texture cache). Call once per frame.
 pub fn pump_text_emoji(ctx: &eframe::egui::Context) {
     use eframe::egui::load::{SizeHint, TexturePoll};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // Only a drawn frame asks for pictures, and a frame that would look like
+    // the one on screen isn't drawn (see eframe's `OnScreen`): after one of
+    // those, an empty list says nothing about what is on screen.
+    static ASKED_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let asked = eframe::egui::epaint::emoji::frames_that_asked();
+    let drawn = ASKED_BEFORE.swap(asked, Relaxed) != asked;
     let wanted = match TEXT_EMOJI.lock() {
         Ok(mut g) => std::mem::take(&mut g.get_or_insert_with(Default::default).wanted),
         Err(_) => return,
     };
     if wanted.is_empty() {
-        if let Ok(mut g) = TEXT_EMOJI.lock() {
-            if let Some(s) = g.as_mut() {
-                s.ready.clear();
+        if drawn {
+            if let Ok(mut g) = TEXT_EMOJI.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.ready.clear();
+                }
             }
         }
         return;
@@ -109,10 +208,16 @@ pub fn pump_text_emoji(ctx: &eframe::egui::Context) {
     let mut pending = Vec::new();
     let mut failed = Vec::new();
     for seq in wanted {
-        match ctx.try_load_texture(&twemoji_url(&seq), eframe::egui::TextureOptions::LINEAR, SizeHint::default()) {
+        let url = twemoji_url(&seq);
+        match ctx.try_load_texture(&url, eframe::egui::TextureOptions::LINEAR, SizeHint::default()) {
             Ok(TexturePoll::Ready { texture }) => drop(ready.insert(seq, texture.id)),
             // Still downloading or decoding: ask again when the loader repaints.
             Ok(TexturePoll::Pending { .. }) => pending.push(seq),
+            // Nobody drew this one: there is another picture to try, at once.
+            Err(_) if twemoji_url(&seq) != url => {
+                pending.push(seq);
+                ctx.request_repaint();
+            }
             Err(_) => failed.push(seq),
         }
     }
@@ -121,11 +226,19 @@ pub fn pump_text_emoji(ctx: &eframe::egui::Context) {
     let now = std::time::Instant::now();
     state.failed.retain(|_, at| at.elapsed() < RETRY_FAILED);
     state.failed.extend(failed.into_iter().map(|seq| (seq, now)));
-    // A picture that just arrived: draw the frame again with it.
+    // A picture that just arrived: draw the frame again with it (even though
+    // its shapes are the same as the frame on screen).
     if ready.iter().any(|(seq, id)| state.ready.get(seq) != Some(id)) {
+        eframe::egui::epaint::emoji::pictures_changed();
         ctx.request_repaint();
     }
-    state.ready = ready;
+    // A drawn frame asked for every emoji on screen; otherwise only the
+    // pending ones came back, and the rest are still shown.
+    if drawn {
+        state.ready = ready;
+    } else {
+        state.ready.extend(ready);
+    }
     state.wanted.extend(pending);
 }
 
@@ -141,31 +254,72 @@ fn search_terms(emoji: &str) -> Option<(&'static str, &'static str)> {
     MAP.get_or_init(|| crate::emoji_data::SEARCH.iter().map(|(e, codes, words)| (key(e), (*codes, *words))).collect()).get(&key(emoji)).copied()
 }
 
-/// How well a standard emoji answers a search, like Discord's picker: by
-/// its name (0 the name itself, 1 starts with it, 2 contains it), by one of
-/// its other shortcodes (3), or by a word that describes it (4: "laugh"
-/// finds 😂). `query` is lowercase; spaces count as underscores in names.
-pub fn search_rank(emoji: &str, name: &str, query: &str) -> Option<u8> {
-    let q = query.trim().trim_matches(':').replace(' ', "_");
-    if q.is_empty() {
-        return Some(0);
+/// The emoji picker's search, as Discord's (its EmojiStore's
+/// `searchWithoutFetchingLatest` and `getSearchResultsOrder`): an emoji
+/// answers when one of its names, or for a standard emoji one of its
+/// describing words, contains what was typed (case, spaces and underscores
+/// aside), and answers are ranked by how well the name fits.
+pub struct Search {
+    /// What names are matched against: lowercase, no spaces or underscores.
+    needle: String,
+    /// What names are ranked by: lowercase, as typed.
+    typed: String,
+}
+
+impl Search {
+    /// For what's typed in the search box, one colon off each end, as
+    /// Discord takes it (spaces stay: "cat " isn't the name "cat");
+    /// `None` when nothing is.
+    pub fn new(query: &str) -> Option<Self> {
+        let q = query.strip_prefix(':').unwrap_or(query);
+        let typed = q.strip_suffix(':').unwrap_or(q).to_lowercase();
+        let needle: String = typed.chars().filter(|c| *c != ' ' && *c != '_').collect();
+        (!typed.is_empty()).then_some(Self { needle, typed })
     }
-    if name == q {
-        return Some(0);
+
+    /// A name answers when it contains the query (underscores aside).
+    pub fn matches(&self, name: &str) -> bool {
+        name.to_lowercase().replace('_', "").contains(&self.needle)
     }
-    if name.starts_with(&q) {
-        return Some(1);
+
+    /// A standard emoji answers by its name, another of its shortcodes or a
+    /// word that describes it ("laugh" finds 😂).
+    pub fn matches_standard(&self, emoji: &str, name: &str) -> bool {
+        self.matches(name) || search_terms(emoji).is_some_and(|(codes, words)| codes.split(' ').chain(words.split(' ')).any(|w| !w.is_empty() && self.matches(w)))
     }
-    if name.contains(&q) {
-        return Some(2);
+
+    /// Discord's rank for an answer: 1, plus 4 for the name itself, 2 for
+    /// the query as a whole word of it ("cat" in "cat_face", "smiley_cat"
+    /// or "cats"; a capital letter bounds a word too, as in Discord's check),
+    /// 1 when the name starts with it; times a hundredth of how much you use
+    /// the emoji (its frecency), if more than 1. Higher is better; ties go
+    /// by name.
+    pub fn score(&self, name: &str, frecency: Option<f64>) -> f64 {
+        let lower = name.to_lowercase();
+        let exact = lower == self.typed;
+        let word = whole_word(&lower, &self.typed) || whole_word(name, &self.typed);
+        let prefix = lower.starts_with(&self.typed);
+        let base = 1.0 + if exact { 4.0 } else { 0.0 } + if word { 2.0 } else { 0.0 } + if prefix { 1.0 } else { 0.0 };
+        base * frecency.map_or(1.0, |f| (f / 100.0).max(1.0))
     }
-    let (codes, words) = search_terms(emoji)?;
-    if codes.split(' ').any(|c| c.contains(&q)) {
-        return Some(3);
-    }
-    // Every word typed has to begin one of the emoji's words.
-    let typed: Vec<&str> = query.split_whitespace().collect();
-    (!typed.is_empty() && typed.iter().all(|t| words.split(' ').any(|w| w.starts_with(t)))).then_some(4)
+}
+
+/// Discord's `(^|_|[A-Z])query s?([A-Z]|_|$)`: `word` (lowercase) in `name`
+/// at its start or after an underscore or a capital, followed (after an
+/// optional "s") by its end, an underscore or a capital.
+fn whole_word(name: &str, word: &str) -> bool {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with('_') || rest.starts_with(|c: char| c.is_ascii_uppercase());
+    name.char_indices().any(|(i, _)| {
+        let before = &name[..i];
+        let starts = i == 0 || before.ends_with('_') || before.ends_with(|c: char| c.is_ascii_uppercase());
+        starts && name[i..].strip_prefix(word).is_some_and(|rest| ends(rest) || rest.strip_prefix('s').is_some_and(ends))
+    })
+}
+
+/// Whether one of the words that describe a standard emoji has `query` in
+/// it (Discord's ":" list: "smi" finds 🫳 by "dismiss"). `query` is lowercase.
+pub fn described_by(emoji: &str, query: &str) -> bool {
+    !query.is_empty() && search_terms(emoji).is_some_and(|(_, words)| words.split(' ').any(|w| w.contains(query)))
 }
 
 /// The standard emoji for a shortcode typed out, by any of its names
@@ -269,10 +423,16 @@ pub fn qualified(emoji: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Image for an emoji sequence: Discord's Twemoji, as in its own clients.
+/// Image for an emoji sequence: Discord's Twemoji, as in its own clients, or
+/// the picked style's. (One that style doesn't have is Twemoji's.)
 pub fn twemoji_url(seq: &str) -> String {
+    let style = style();
+    if let Some(url) = styled_url(style, seq).filter(|url| !is_missing(url)) {
+        // (Microsoft's are 256 px wide: more than any is drawn at.)
+        return if style == Style::Microsoft { url + "#fit=72x72" } else { url };
+    }
     let url = twemoji_png(seq);
-    if ANY_MISSING.load(std::sync::atomic::Ordering::Relaxed) && MISSING.lock().is_ok_and(|m| m.as_ref().is_some_and(|m| m.contains(&url))) {
+    if is_missing(&url) {
         // (Up to the first joiner; failing that, the first character alone.)
         let head = seq.split('\u{200D}').next().unwrap_or(seq);
         let first: String = seq.chars().take(1).collect();
@@ -331,6 +491,9 @@ mod tests {
         assert_eq!(qualified("\u{2764}"), "\u{2764}\u{FE0F}");
         assert_eq!(qualified("\u{1F980}"), "\u{1F980}");
         assert_eq!(qualified("\u{1F44D}\u{1F3FD}"), "\u{1F44D}\u{1F3FD}");
+        // The picker table's thumbs carry U+FE0F, an Unknown Emoji to Discord's reactions (#278).
+        assert_eq!(qualified("\u{1F44D}\u{FE0F}"), "\u{1F44D}");
+        assert_eq!(qualified("\u{1F44E}\u{FE0F}"), "\u{1F44E}");
     }
 
     #[test]
@@ -349,17 +512,65 @@ mod tests {
     }
 
     #[test]
+    fn other_styles_name_their_files_in_full() {
+        let apple = |seq| styled_url(Style::Apple, seq).unwrap();
+        assert!(apple("🦀").ends_with("/64/1f980.png"));
+        assert!(apple("\u{2764}").ends_with("/2764-fe0f.png") && apple("\u{2764}\u{FE0F}").ends_with("/2764-fe0f.png"));
+        assert!(apple("\u{2753}\u{FE0F}").ends_with("/2753.png"));
+        assert!(apple("1\u{20E3}").ends_with("/0031-fe0f-20e3.png"));
+        assert!(apple("\u{1F937}\u{200D}\u{2642}").ends_with("/1f937-200d-2642-fe0f.png"));
+        assert!(apple("\u{1F3CC}\u{1F3FD}\u{200D}\u{2642}\u{FE0F}").ends_with("/1f3cc-1f3fd-200d-2642-fe0f.png"));
+        assert!(apple("\u{1F3F3}\u{200D}\u{1F308}").ends_with("/1f3f3-fe0f-200d-1f308.png"));
+        assert_eq!(styled_url(Style::Discord, "🦀"), None);
+        assert_eq!(styled_url(Style::Microsoft, "🇨🇿"), None);
+        assert!(styled_url(Style::Microsoft, "😀").unwrap().ends_with("/1f600.webp"));
+        // The numbers saved in a running RustCord are the styles' places.
+        assert!(Style::ALL.iter().enumerate().all(|(i, (s, _))| *s as usize == i));
+    }
+
+    #[test]
     fn search() {
-        assert_eq!(search_rank("😂", "joy", "joy"), Some(0));
-        assert_eq!(search_rank("😂", "joy", "jo"), Some(1));
-        assert_eq!(search_rank("😂", "joy", "tears"), Some(3));
-        assert_eq!(search_rank("😂", "joy", "laugh"), Some(4));
-        assert_eq!(search_rank("👍", "thumbsup", "thumbs up"), Some(3));
-        assert_eq!(search_rank("👍", "thumbsup", "like"), Some(4));
-        assert_eq!(search_rank("😂", "joy", "crab"), None);
         assert_eq!(by_any_name("joy"), Some("😂"));
         assert_eq!(by_any_name("tears_of_joy"), Some("😂"));
         assert_eq!(by_any_name("nope_nothing"), None);
+    }
+
+    #[test]
+    fn picker_search_matches_like_discord() {
+        assert!(Search::new("").is_none());
+        assert!(Search::new("::").is_none());
+        let s = Search::new(":Thumbs Up:").unwrap();
+        assert!(s.matches("thumbs_up") && s.matches("ThumbsUp"));
+        assert!(s.matches_standard("👍", "thumbsup"));
+        // Inside a describing word, not only at its start (Discord's "contains").
+        assert!(Search::new("augh").unwrap().matches_standard("😂", "joy"));
+        assert!(!Search::new("crab").unwrap().matches_standard("😂", "joy"));
+        // Two words typed must sit together in one name or word.
+        assert!(!Search::new("happy crying").unwrap().matches_standard("😂", "joy"));
+    }
+
+    #[test]
+    fn picker_search_ranks_like_discord() {
+        let s = Search::new("cat").unwrap();
+        // The name itself 1+4+2+1, a whole first word 1+2+1, a word later
+        // 1+2, a start that isn't a word 1+1, inside 1.
+        assert_eq!(s.score("cat", None), 8.0);
+        assert_eq!(s.score("cat_face", None), 4.0);
+        assert_eq!(s.score("smiley_cat", None), 3.0);
+        assert_eq!(s.score("cats", None), 4.0);
+        assert_eq!(s.score("catapult", None), 2.0);
+        assert_eq!(s.score("scatter", None), 1.0);
+        // A capital bounds a word too, but the check is case-sensitive, as
+        // Discord's: "pepe" only starts "PepeLaugh", "laugh" is a word of "KEKlaugh".
+        assert_eq!(Search::new("pepe").unwrap().score("PepeLaugh", None), 2.0);
+        assert_eq!(Search::new("laugh").unwrap().score("KEKlaugh", None), 3.0);
+        // Use multiplies it, but never below the name's own rank.
+        assert_eq!(s.score("scatter", Some(400.0)), 4.0);
+        assert_eq!(s.score("scatter", Some(50.0)), 1.0);
+        // A space typed after it still finds the name, but no longer is it.
+        let spaced = Search::new("cat ").unwrap();
+        assert!(spaced.matches("cat"));
+        assert_eq!(spaced.score("cat", None), 1.0);
     }
 
     #[test]

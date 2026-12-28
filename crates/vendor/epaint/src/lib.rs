@@ -45,9 +45,9 @@ pub mod util;
 pub use self::{
     bezier::{CubicBezierShape, QuadraticBezierShape},
     color::ColorMode,
-    image::{ColorImage, FontImage, ImageData, ImageDelta},
+    image::{ColorImage, FontImage, ImageData, ImageDelta, VideoColors, VideoFormat, VideoImage},
     margin::Margin,
-    mesh::{Mesh, Mesh16, Vertex},
+    mesh::{GpuShape, Mesh, Mesh16, Vertex},
     shadow::Shadow,
     shape::{
         CircleShape, EllipseShape, PaintCallback, PaintCallbackInfo, PathShape, RectShape,

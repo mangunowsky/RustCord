@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //! One bounded decoder and reorder window per authenticated remote speaker.
+//!
+//! RustCord: a lost packet is rebuilt from the next one's in-band FEC when it is here.
 use crate::{Frame, crypto::MAX_PARTICIPANTS, jitter::Jitter};
 use opus2::{Channels, Decoder};
 
@@ -53,6 +55,20 @@ impl Mixer {
         });
         Ok(())
     }
+    /// Free a decoder for `user` when all are taken: first one that never played anything,
+    /// else one that is quiet now.
+    pub fn make_room(&mut self, user: u64) {
+        if self.speakers.len() < MAX_PARTICIPANTS - 1 || self.speakers.iter().any(|s| s.user == user) {
+            return;
+        }
+        let spare = self
+            .speakers
+            .iter()
+            .position(|s| s.length == 0 && s.activity == 0)
+            .or_else(|| self.speakers.iter().position(|s| s.activity == 0))
+            .unwrap_or(0);
+        self.speakers.remove(spare);
+    }
     pub fn remove(&mut self, user: u64) {
         self.speakers.retain(|s| s.user != user);
     }
@@ -82,6 +98,17 @@ impl Mixer {
             .filter(|s| s.activity > 0)
             .map(|s| s.user)
     }
+    /// Someone is talking and heard: not turned all the way down (a local mute is volume 0).
+    pub fn heard_speaking(&self, volumes: &[(u64, u16)]) -> bool {
+        self.speakers.iter().any(|s| {
+            s.activity > 0
+                && volumes
+                    .iter()
+                    .take(64)
+                    .find(|(user, _)| *user == s.user)
+                    .is_none_or(|(_, percent)| *percent > 0)
+        })
+    }
     /// Mix one 20ms frame, preserving up to 120ms packets without bursting playback queues.
     #[cfg(test)]
     pub fn pop(&mut self) -> (Option<Frame>, bool) {
@@ -91,13 +118,14 @@ impl Mixer {
         let mut output = [0.0; 960];
         let mut active = false;
         let mut heard = false;
+        let limit = crate::volume_limit();
         for speaker in &mut self.speakers {
             let gain = f32::from(
                 volumes
                     .iter()
                     .take(64)
                     .find(|(user, _)| *user == speaker.user)
-                    .map_or(100, |(_, percent)| (*percent).min(200)),
+                    .map_or(100, |(_, percent)| (*percent).min(limit)),
             ) / 100.0;
             let mut energy = 0.0;
             let mut filled = 0;
@@ -122,11 +150,24 @@ impl Mixer {
                     } else {
                         speaker.pcm.len()
                     };
-                    let Ok(length) =
+                    // A lost packet whose successor is already here: Opus rebuilds it from
+                    // the redundant copy senders put in the next packet (in-band FEC, as
+                    // Discord's clients send it), better than guessing it from the past.
+                    // A successor it can't decode falls back to plain concealment.
+                    let rebuilt = if opus.is_empty() {
                         speaker
-                            .decoder
-                            .decode_float(&opus, &mut speaker.pcm[..limit], false)
-                    else {
+                            .jitter
+                            .fec_source()
+                            .and_then(|next| speaker.decoder.decode_float(next, &mut speaker.pcm[..limit], true).ok())
+                    } else {
+                        None
+                    };
+                    if rebuilt.is_some() {
+                        crate::health::count(&crate::health::FEC_REBUILT);
+                    }
+                    let Some(length) = rebuilt.or_else(|| {
+                        speaker.decoder.decode_float(&opus, &mut speaker.pcm[..limit], false).ok()
+                    }) else {
                         continue;
                     };
                     speaker.offset = 0;
@@ -149,10 +190,9 @@ impl Mixer {
             }
             speaker.activity = crate::activity::hold(energy, speaker.activity);
         }
-        // Many people talking at once are hard-limited, not compressed.
-        output
-            .iter_mut()
-            .for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        if limit == 200 {
+            output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        }
         (active.then_some(output), heard)
     }
 }
@@ -167,6 +207,31 @@ mod tests {
         let mut encoded = [0; 1275];
         let length = encoder.encode_float(&pcm, &mut encoded).unwrap();
         encoded[..length].to_vec()
+    }
+    #[test]
+    fn a_full_mixer_makes_room_without_dropping_who_is_talking() {
+        let full = MAX_PARTICIPANTS as u64 - 1;
+        let mut mixer = Mixer::default();
+        mixer.make_room(1);
+        for user in 1..=full {
+            mixer.announce(user, user as u32).unwrap();
+        }
+        // The first one talks.
+        for sequence in 1..=6 {
+            mixer.push(1, sequence, opus(0.05));
+            mixer.pop();
+        }
+        assert_eq!(mixer.speaking().collect::<Vec<_>>(), [1]);
+        assert!(mixer.announce(500, 500).is_err());
+        mixer.make_room(2); // Known already: nobody leaves.
+        assert_eq!(mixer.user(2), Some(2));
+        for user in 500..900 {
+            mixer.make_room(user);
+            mixer.announce(user, user as u32).unwrap();
+        }
+        assert_eq!(mixer.user(1), Some(1));
+        assert_eq!(mixer.user(899), Some(899));
+        assert_eq!(mixer.speakers.len() as u64, full);
     }
     #[test]
     fn independent_streams_mix_on_one_clock_and_release_on_leave() {

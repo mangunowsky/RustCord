@@ -2,11 +2,13 @@
 //! Discord's "Keyboard Combos" dialog, Ctrl + / or ⌘ / on macOS) and the
 //! app-wide keys themselves. Ctrl on Windows and Linux is ⌘ on macOS.
 
-use crate::app::{RustCord, Screen};
-use crate::style::{overlay, Theme};
+use crate::app::{RustCord, Screen, FAVORITES};
+use crate::style::{bold_font, overlay, Theme};
+use discord::model::{channel_kind, Id};
 use eframe::egui::{
     self, load::Bytes, pos2, vec2, Align2, Color32, CursorIcon, FontId, ImageSource, Key, Modifiers, Order, Rect, Rounding, Sense, Stroke, Ui,
 };
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub const MAC: bool = cfg!(target_os = "macos");
@@ -36,31 +38,114 @@ enum Platforms {
     NotMac,
 }
 
+impl Platforms {
+    const fn matches(self, mac: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Mac => mac,
+            Self::NotMac => !mac,
+        }
+    }
+}
+
 pub struct Shortcut {
     pub label: &'static str,
     /// Each combination on its own line (back, then forward).
     pub combos: &'static [&'static [KeyToken]],
     on: Platforms,
+    /// The editable keybinds (`keybinds.rs`) this shortcut controls, when
+    /// it has any: its combinations then come from the current bindings
+    /// instead of `combos`, which stays the built-in display.
+    pub binds: &'static [&'static str],
 }
 
 const fn all(label: &'static str, combos: &'static [&'static [KeyToken]]) -> Shortcut {
-    Shortcut { label, combos, on: Platforms::All }
+    Shortcut { label, combos, on: Platforms::All, binds: &[] }
 }
 
 const fn mac(label: &'static str, combos: &'static [&'static [KeyToken]]) -> Shortcut {
-    Shortcut { label, combos, on: Platforms::Mac }
+    Shortcut { label, combos, on: Platforms::Mac, binds: &[] }
 }
 
 const fn not_mac(label: &'static str, combos: &'static [&'static [KeyToken]]) -> Shortcut {
-    Shortcut { label, combos, on: Platforms::NotMac }
+    Shortcut { label, combos, on: Platforms::NotMac, binds: &[] }
+}
+
+/// A shortcut with editable keybinds behind it.
+const fn edit(mut s: Shortcut, binds: &'static [&'static str]) -> Shortcut {
+    s.binds = binds;
+    s
 }
 
 /// What RustCord answers to, in Discord's groups and, where Discord has the
 /// same shortcut, with its wording.
 const GROUPS: &[(&str, &[Shortcut])] = &[
+    // Discord's: the keys of a message focused with the keyboard (Tab in
+    // the message box, then ↑).
     (
         "Messages",
         &[
+            all("Edit Message", &[&[K::Text("E")]]),
+            all("Delete Message", &[&[K::Text("BACKSPACE")]]),
+            all("Pin Message", &[&[K::Text("P")]]),
+            all("Add Reaction", &[&[K::Text("+")]]),
+            all("Reply", &[&[K::Text("R")]]),
+            all("Forward Message", &[&[K::Text("F")]]),
+            all("Speak Message", &[&[K::Text("S")]]),
+            all("Copy Text", &[&[K::Mod, K::Text("C")]]),
+            all("Mark Unread", &[&[K::Alt, K::Enter], &[K::Alt, K::Text("CLICK")]]),
+            all("Focus text area", &[&[K::Esc]]),
+        ],
+    ),
+    (
+        "Navigation",
+        &[
+            edit(not_mac("Navigate between servers", &[&[K::Mod, K::Alt, K::Up], &[K::Mod, K::Alt, K::Down]]), &["server_up", "server_down"]),
+            edit(not_mac("Navigate between channels", &[&[K::Alt, K::Up], &[K::Alt, K::Down]]), &["channel_up", "channel_down"]),
+            edit(not_mac("Navigate forward and backward in page history", &[&[K::Alt, K::Left], &[K::Alt, K::Right]]), &["back", "forward"]),
+            edit(mac("Navigate forward and backward in page history", &[&[K::Mod, K::Text("[")], &[K::Mod, K::Text("]")]]), &["back", "forward"]),
+            edit(not_mac("Navigate between unread channels", &[&[K::Alt, K::Shift, K::Up], &[K::Alt, K::Shift, K::Down]]), &["unread_up", "unread_down"]),
+            edit(
+                not_mac("Navigate between unread channels with mentions", &[&[K::Mod, K::Shift, K::Alt, K::Up], &[K::Mod, K::Shift, K::Alt, K::Down]]),
+                &["mention_up", "mention_down"],
+            ),
+            edit(all("Navigate to current call", &[&[K::Mod, K::Shift, K::Alt, K::Text("V")]]), &["current_call"]),
+            edit(all("Toggle between last server and DMs", &[&[K::Mod, K::Alt, K::Right]]), &["last_server"]),
+            edit(all("Toggle QuickSwitcher", &[&[K::Mod, K::Text("K")]]), &["quick_switcher"]),
+            edit(all("Run a command", &[&[K::Mod, K::Shift, K::Text("P")]]), &["commands"]),
+            edit(all("Create or join a server", &[&[K::Mod, K::Shift, K::Text("N")]]), &["create_server"]),
+        ],
+    ),
+    (
+        "Voice and Video",
+        &[
+            edit(all("Toggle mute", &[&[K::Mod, K::Shift, K::Text("M")]]), &["mute"]),
+            edit(all("Toggle deafen", &[&[K::Mod, K::Shift, K::Text("D")]]), &["deafen"]),
+            edit(all("Answer incoming call", &[&[K::Mod, K::Enter]]), &["answer_call"]),
+            all("Decline incoming call", &[&[K::Esc]]),
+            edit(all("Toggle soundboard", &[&[K::Mod, K::Shift, K::Text("B")]]), &["soundboard"]),
+        ],
+    ),
+    (
+        "Chat",
+        &[
+            all("Send message", &[&[K::Enter]]),
+            all("New line", &[&[K::Shift, K::Enter]]),
+            all("Mark channel as read or cancel a reply", &[&[K::Esc]]),
+            edit(all("Mark server read", &[&[K::Shift, K::Esc]]), &["mark_server_read"]),
+            edit(all("Toggle pins popout", &[&[K::Mod, K::Text("P")]]), &["pins"]),
+            all("Toggle inbox popout", &[&[K::Mod, K::Text("I")]]),
+            all("Mark top inbox channel read", &[&[K::Mod, K::Shift, K::Text("E")]]),
+            edit(all("Toggle channel member list or voice text chat", &[&[K::Mod, K::Text("U")]]), &["members"]),
+            edit(all("Toggle emoji picker", &[&[K::Mod, K::Text("E")]]), &["emoji"]),
+            edit(all("Toggle GIF picker", &[&[K::Mod, K::Text("G")]]), &["gifs"]),
+            edit(all("Toggle sticker picker", &[&[K::Mod, K::Text("S")]]), &["stickers"]),
+            edit(all("Scroll chat up or down", &[&[K::Text("PAGE UP")], &[K::Text("PAGE DOWN")]]), &["page_up", "page_down"]),
+            edit(all("Jump to oldest unread message", &[&[K::Shift, K::Text("PAGE UP")]]), &["oldest_unread"]),
+            edit(all("Upload a file", &[&[K::Mod, K::Shift, K::Text("U")]]), &["upload"]),
+            edit(all("Copy channel link", &[&[K::Mod, K::Shift, K::Text("L")]]), &["copy_channel_link"]),
+            all("Pick from a mention, emoji or command list", &[&[K::Tab]]),
+            all("Move in a mention, emoji or command list", &[&[K::Up], &[K::Down]]),
             all("Edit your last message (empty box)", &[&[K::Up]]),
             all("Save an edit", &[&[K::Enter]]),
             all("Cancel an edit", &[&[K::Esc]]),
@@ -69,40 +154,24 @@ const GROUPS: &[(&str, &[Shortcut])] = &[
         ],
     ),
     (
-        "Navigation",
-        &[
-            not_mac("Navigate forward and backward in page history", &[&[K::Alt, K::Left], &[K::Alt, K::Right]]),
-            mac("Navigate forward and backward in page history", &[&[K::Mod, K::Text("[")], &[K::Mod, K::Text("]")]]),
-            all("Toggle QuickSwitcher", &[&[K::Mod, K::Text("K")]]),
-        ],
-    ),
-    (
-        "Voice and Video",
-        &[all("Toggle mute", &[&[K::Mod, K::Shift, K::Text("M")]]), all("Toggle deafen", &[&[K::Mod, K::Shift, K::Text("D")]])],
-    ),
-    (
-        "Chat",
-        &[
-            all("Send message", &[&[K::Enter]]),
-            all("New line", &[&[K::Shift, K::Enter]]),
-            all("Mark channel as read or cancel a reply", &[&[K::Esc]]),
-            all("Pick from a mention, emoji or command list", &[&[K::Tab]]),
-            all("Move in a mention, emoji or command list", &[&[K::Up], &[K::Down]]),
-        ],
-    ),
-    (
         "Miscellaneous",
         &[
-            all("Search", &[&[K::Mod, K::Text("F")]]),
-            all("Open User Settings", &[&[K::Mod, K::Text(",")]]),
-            all("Zoom in or out", &[&[K::Mod, K::Text("+")], &[K::Mod, K::Text("-")]]),
-            all("Reset zoom", &[&[K::Mod, K::Text("0")]]),
-            all("Reload RustCord", &[&[K::Mod, K::Text("R")]]),
+            edit(all("Get help", &[&[K::Mod, K::Shift, K::Text("H")], &[K::Text("F1")]]), &["help"]),
+            edit(all("Search", &[&[K::Mod, K::Text("F")]]), &["search"]),
+            edit(all("Open User Settings", &[&[K::Mod, K::Text(",")]]), &["settings"]),
+            edit(all("Zoom in or out", &[&[K::Mod, K::Text("+")], &[K::Mod, K::Text("-")]]), &["zoom_in", "zoom_out"]),
+            edit(all("Reset zoom", &[&[K::Mod, K::Text("0")]]), &["zoom_reset"]),
+            edit(all("Reload RustCord", &[&[K::Mod, K::Text("R")]]), &["reload"]),
             all("Close a window or menu", &[&[K::Esc]]),
-            mac("Close the window", &[&[K::Mod, K::Text("W")]]),
+            edit(mac("Close the window", &[&[K::Mod, K::Text("W")]]), &["close_window"]),
         ],
     ),
 ];
+
+/// The line under a group's heading: Discord's for its message keys.
+pub fn group_note(name: &str) -> Option<&'static str> {
+    (name == "Messages").then_some("These shortcuts work when focused on a message.")
+}
 
 /// The groups as this platform has them.
 pub fn groups(mac: bool) -> impl Iterator<Item = (&'static str, Vec<&'static Shortcut>)> {
@@ -166,6 +235,8 @@ pub const COMBOS_TOGGLE: &[KeyToken] = &[K::Mod, K::Text("/")];
 pub(crate) enum Action {
     Reload,
     QuickSwitcher,
+    /// Ctrl + Shift + P: the command palette (`palette.rs`).
+    Commands,
     Settings,
     Combos,
     Search,
@@ -177,6 +248,42 @@ pub(crate) enum Action {
     Mute,
     Deafen,
     CloseWindow,
+    /// Discord's Ctrl + Alt + ↑ / ↓: the server above / below (`true`: below).
+    Server(bool),
+    /// Alt + ↑ / ↓: the channel above / below.
+    Channel(bool),
+    /// Alt + Shift + ↑ / ↓: the next unread channel up / down.
+    Unread(bool),
+    /// Ctrl + Shift + Alt + ↑ / ↓: the next channel that mentions you.
+    Mention(bool),
+    /// Page Up / Page Down: the chat a page up / down (`true`: down).
+    Page(bool),
+    /// Shift + Esc: the open server read.
+    MarkServerRead,
+    /// Ctrl + P: the pins popout.
+    Pins,
+    /// Ctrl + U: the member list (a DM's profile panel).
+    Members,
+    /// Ctrl + E / G / S: the expression picker on that tab.
+    Expression(crate::features::ExpressionTab),
+    /// Shift + Page Up: the oldest message you haven't read.
+    OldestUnread,
+    /// Ctrl + Shift + U: the file dialog for an upload.
+    Upload,
+    /// Ctrl + Shift + L: the channel's link on the clipboard.
+    CopyChannelLink,
+    /// Ctrl + Shift + N: Discord's Create a Server dialog.
+    CreateServer,
+    /// Ctrl + Shift + B: the soundboard (in a call).
+    Soundboard,
+    /// Ctrl + Enter: the ringing call answered.
+    AnswerCall,
+    /// Ctrl + Shift + Alt + V: the call you're in.
+    CurrentCall,
+    /// Ctrl + Alt + →: the last server you were in, or Home from a server.
+    LastServer,
+    /// Ctrl + Shift + H or F1: Discord's help center.
+    Help,
 }
 
 impl Action {
@@ -187,41 +294,269 @@ impl Action {
 
     /// Holding the keys repeats it.
     const fn repeats(self) -> bool {
-        matches!(self, Self::ZoomIn | Self::ZoomOut)
+        matches!(self, Self::ZoomIn | Self::ZoomOut | Self::Page(_))
+    }
+
+    /// Only for the chat on screen: with a dialog, menu or list up, the key
+    /// is left to it.
+    const fn chat_only(self) -> bool {
+        matches!(
+            self,
+            Self::Page(_) | Self::MarkServerRead | Self::Pins | Self::Members | Self::Expression(_) | Self::OldestUnread | Self::Upload | Self::CopyChannelLink
+        )
     }
 }
 
-/// The app-wide action for a key press, if any. Never with Alt held (except
-/// Discord's Alt + ← / → off macOS), so AltGr letters still type and the
-/// text box keeps Ctrl's text-editing keys on macOS.
-pub(crate) fn action(key: Key, m: Modifiers, mac: bool) -> Option<Action> {
-    if !mac && m.alt && !m.ctrl && !m.shift {
-        return match key {
-            Key::ArrowLeft => Some(Action::Back),
-            Key::ArrowRight => Some(Action::Forward),
-            _ => None,
-        };
+/// A built-in combination of a shortcut, as [`SPECS`] lists it.
+#[derive(Clone, Copy)]
+struct Def {
+    key: Key,
+    modifier: bool,
+    alt: bool,
+    /// `None`: Shift doesn't matter (Ctrl + / and Ctrl + ? are one key on
+    /// most keyboards).
+    shift: Option<bool>,
+    on: Platforms,
+}
+
+impl Def {
+    const fn modified(key: Key, alt: bool, shift: bool) -> Self {
+        Self { key, modifier: true, alt, shift: Some(shift), on: Platforms::All }
     }
-    if !m.command || m.alt {
-        return None;
+
+    const fn alt(key: Key, shift: bool) -> Self {
+        Self { key, modifier: false, alt: true, shift: Some(shift), on: Platforms::All }
     }
-    let plain = !m.shift;
-    Some(match key {
-        Key::R => Action::Reload,
-        Key::K if plain => Action::QuickSwitcher,
-        Key::Comma if plain => Action::Settings,
-        Key::Slash | Key::Questionmark => Action::Combos,
-        Key::F if plain => Action::Search,
-        Key::OpenBracket if mac && plain => Action::Back,
-        Key::CloseBracket if mac && plain => Action::Forward,
-        Key::Plus | Key::Equals => Action::ZoomIn,
-        Key::Minus => Action::ZoomOut,
-        Key::Num0 => Action::ZoomReset,
-        Key::M if m.shift => Action::Mute,
-        Key::D if m.shift => Action::Deafen,
-        Key::W if mac && plain => Action::CloseWindow,
-        _ => return None,
+
+    const fn plain(key: Key, shift: bool) -> Self {
+        Self { key, modifier: false, alt: false, shift: Some(shift), on: Platforms::All }
+    }
+
+    const fn any_shift(mut self) -> Self {
+        self.shift = None;
+        self
+    }
+
+    const fn on(mut self, on: Platforms) -> Self {
+        self.on = on;
+        self
+    }
+
+    fn matches(&self, key: Key, m: Modifiers) -> bool {
+        self.key == key && self.modifier == m.command && self.alt == m.alt && self.shift.is_none_or(|s| s == m.shift)
+    }
+
+    fn binding(&self) -> crate::keybinds::Binding {
+        crate::keybinds::Binding { key: self.key.name().to_string(), modifier: self.modifier, alt: self.alt, shift: self.shift.unwrap_or(false) }
+    }
+}
+
+/// One of RustCord's own shortcuts: its id (as saved in `prefs.json`), what
+/// it does, and its built-in combinations on each platform.
+struct KeybindSpec {
+    id: &'static str,
+    action: Action,
+    defaults: &'static [Def],
+}
+
+const SPECS: &[KeybindSpec] = &[
+    KeybindSpec { id: "reload", action: Action::Reload, defaults: &[Def::modified(Key::R, false, false).any_shift()] },
+    KeybindSpec { id: "quick_switcher", action: Action::QuickSwitcher, defaults: &[Def::modified(Key::K, false, false)] },
+    KeybindSpec { id: "commands", action: Action::Commands, defaults: &[Def::modified(Key::P, false, true)] },
+    KeybindSpec { id: "settings", action: Action::Settings, defaults: &[Def::modified(Key::Comma, false, false)] },
+    KeybindSpec {
+        id: "combos",
+        action: Action::Combos,
+        defaults: &[Def::modified(Key::Slash, false, false).any_shift(), Def::modified(Key::Questionmark, false, false).any_shift()],
+    },
+    KeybindSpec { id: "search", action: Action::Search, defaults: &[Def::modified(Key::F, false, false)] },
+    KeybindSpec {
+        id: "back",
+        action: Action::Back,
+        defaults: &[Def::alt(Key::ArrowLeft, false).on(Platforms::NotMac), Def::modified(Key::OpenBracket, false, false).on(Platforms::Mac)],
+    },
+    KeybindSpec {
+        id: "forward",
+        action: Action::Forward,
+        defaults: &[Def::alt(Key::ArrowRight, false).on(Platforms::NotMac), Def::modified(Key::CloseBracket, false, false).on(Platforms::Mac)],
+    },
+    KeybindSpec {
+        id: "zoom_in",
+        action: Action::ZoomIn,
+        defaults: &[Def::modified(Key::Plus, false, false).any_shift(), Def::modified(Key::Equals, false, false).any_shift()],
+    },
+    KeybindSpec { id: "zoom_out", action: Action::ZoomOut, defaults: &[Def::modified(Key::Minus, false, false).any_shift()] },
+    KeybindSpec { id: "zoom_reset", action: Action::ZoomReset, defaults: &[Def::modified(Key::Num0, false, false).any_shift()] },
+    KeybindSpec { id: "mute", action: Action::Mute, defaults: &[Def::modified(Key::M, false, true)] },
+    KeybindSpec { id: "deafen", action: Action::Deafen, defaults: &[Def::modified(Key::D, false, true)] },
+    KeybindSpec { id: "close_window", action: Action::CloseWindow, defaults: &[Def::modified(Key::W, false, false).on(Platforms::Mac)] },
+    KeybindSpec { id: "server_up", action: Action::Server(false), defaults: &[Def::modified(Key::ArrowUp, true, false).on(Platforms::NotMac)] },
+    KeybindSpec { id: "server_down", action: Action::Server(true), defaults: &[Def::modified(Key::ArrowDown, true, false).on(Platforms::NotMac)] },
+    KeybindSpec { id: "channel_up", action: Action::Channel(false), defaults: &[Def::alt(Key::ArrowUp, false).on(Platforms::NotMac)] },
+    KeybindSpec { id: "channel_down", action: Action::Channel(true), defaults: &[Def::alt(Key::ArrowDown, false).on(Platforms::NotMac)] },
+    KeybindSpec { id: "unread_up", action: Action::Unread(false), defaults: &[Def::alt(Key::ArrowUp, true).on(Platforms::NotMac)] },
+    KeybindSpec { id: "unread_down", action: Action::Unread(true), defaults: &[Def::alt(Key::ArrowDown, true).on(Platforms::NotMac)] },
+    KeybindSpec { id: "mention_up", action: Action::Mention(false), defaults: &[Def::modified(Key::ArrowUp, true, true).on(Platforms::NotMac)] },
+    KeybindSpec { id: "mention_down", action: Action::Mention(true), defaults: &[Def::modified(Key::ArrowDown, true, true).on(Platforms::NotMac)] },
+    KeybindSpec { id: "current_call", action: Action::CurrentCall, defaults: &[Def::modified(Key::V, true, true)] },
+    KeybindSpec { id: "last_server", action: Action::LastServer, defaults: &[Def::modified(Key::ArrowRight, true, false)] },
+    KeybindSpec { id: "create_server", action: Action::CreateServer, defaults: &[Def::modified(Key::N, false, true)] },
+    KeybindSpec { id: "answer_call", action: Action::AnswerCall, defaults: &[Def::modified(Key::Enter, false, false)] },
+    KeybindSpec { id: "soundboard", action: Action::Soundboard, defaults: &[Def::modified(Key::B, false, true)] },
+    KeybindSpec { id: "mark_server_read", action: Action::MarkServerRead, defaults: &[Def::plain(Key::Escape, true)] },
+    KeybindSpec { id: "pins", action: Action::Pins, defaults: &[Def::modified(Key::P, false, false)] },
+    KeybindSpec { id: "members", action: Action::Members, defaults: &[Def::modified(Key::U, false, false)] },
+    KeybindSpec { id: "emoji", action: Action::Expression(crate::features::ExpressionTab::Emoji), defaults: &[Def::modified(Key::E, false, false)] },
+    KeybindSpec { id: "gifs", action: Action::Expression(crate::features::ExpressionTab::Gifs), defaults: &[Def::modified(Key::G, false, false)] },
+    KeybindSpec { id: "stickers", action: Action::Expression(crate::features::ExpressionTab::Stickers), defaults: &[Def::modified(Key::S, false, false)] },
+    KeybindSpec { id: "page_up", action: Action::Page(false), defaults: &[Def::plain(Key::PageUp, false)] },
+    KeybindSpec { id: "page_down", action: Action::Page(true), defaults: &[Def::plain(Key::PageDown, false)] },
+    KeybindSpec { id: "oldest_unread", action: Action::OldestUnread, defaults: &[Def::plain(Key::PageUp, true)] },
+    KeybindSpec { id: "upload", action: Action::Upload, defaults: &[Def::modified(Key::U, false, true)] },
+    KeybindSpec { id: "copy_channel_link", action: Action::CopyChannelLink, defaults: &[Def::modified(Key::L, false, true)] },
+    KeybindSpec { id: "help", action: Action::Help, defaults: &[Def::modified(Key::H, false, true), Def::plain(Key::F1, false)] },
+];
+
+fn spec(id: &str) -> Option<&'static KeybindSpec> {
+    SPECS.iter().find(|s| s.id == id)
+}
+
+/// The combinations a shortcut has now: the recorded one when it was
+/// changed, none when it was switched off, else its built-in ones.
+pub(crate) fn current_bindings(id: &str, mac: bool, overrides: &crate::keybinds::KeybindOverrides) -> Vec<crate::keybinds::Binding> {
+    if let Some(binding) = overrides.get(id) {
+        return binding.iter().cloned().collect();
+    }
+    spec(id).map(|s| s.defaults.iter().filter(|d| d.on.matches(mac)).map(Def::binding).collect()).unwrap_or_default()
+}
+
+/// Whether shortcut `s` answers to `b` now.
+fn answers(s: &KeybindSpec, mac: bool, overrides: &crate::keybinds::KeybindOverrides, b: &crate::keybinds::Binding) -> bool {
+    match overrides.get(s.id) {
+        Some(own) => own.as_ref() == Some(b),
+        // (With "Shift doesn't matter" counted: Ctrl + Shift + R reloads too.)
+        None => s.defaults.iter().any(|d| {
+            d.on.matches(mac) && d.key.name() == b.key && d.modifier == b.modifier && d.alt == b.alt && d.shift.is_none_or(|shift| shift == b.shift)
+        }),
+    }
+}
+
+/// Whether `candidate` is taken: another shortcut's combination, one of the
+/// inbox's (which can't be changed), a text box's own, or on Windows one of
+/// the Custom Keybinds, which work in any app.
+pub(crate) fn conflicts(overrides: &crate::keybinds::KeybindOverrides, mac: bool, id: &str, candidate: &crate::keybinds::Binding) -> bool {
+    let inbox = candidate.modifier && !candidate.alt && candidate.key() == Some(if candidate.shift { Key::E } else { Key::I });
+    inbox
+        || candidate.edits_text(mac)
+        || candidate.virtual_key().is_some_and(|(vk, mods)| crate::hotkey::is_toggle(vk, mods))
+        || SPECS.iter().any(|s| s.id != id && answers(s, mac, overrides, candidate))
+}
+
+/// Gives shortcuts their built-in combinations back. One recorded for
+/// another shortcut meanwhile leaves that one, which goes back to its own.
+pub(crate) fn reset(overrides: &mut crate::keybinds::KeybindOverrides, mac: bool, ids: &[&str]) {
+    let mut back: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    while let Some(id) = back.pop() {
+        overrides.remove(&id);
+        let Some(s) = spec(&id) else { continue };
+        let taken = overrides.iter().filter(|(_, b)| b.as_ref().is_some_and(|b| answers(s, mac, &Default::default(), b)));
+        back.extend(taken.map(|(other, _)| other.clone()));
+    }
+}
+
+/// A recorded binding's keys, as the shortcut list draws them.
+pub(crate) fn binding_tokens(b: &crate::keybinds::Binding) -> Vec<KeyToken> {
+    let mut keys = Vec::new();
+    if b.modifier {
+        keys.push(K::Mod);
+    }
+    if b.alt {
+        keys.push(K::Alt);
+    }
+    if b.shift {
+        keys.push(K::Shift);
+    }
+    if let Some(k) = b.key() {
+        keys.push(key_token(k));
+    }
+    keys
+}
+
+fn key_token(key: Key) -> KeyToken {
+    match key {
+        Key::Enter => K::Enter,
+        Key::Escape => K::Esc,
+        Key::Tab => K::Tab,
+        Key::ArrowUp => K::Up,
+        Key::ArrowDown => K::Down,
+        Key::ArrowLeft => K::Left,
+        Key::ArrowRight => K::Right,
+        Key::Backspace => K::Text("BACKSPACE"),
+        Key::Space => K::Text("SPACE"),
+        Key::PageUp => K::Text("PAGE UP"),
+        Key::PageDown => K::Text("PAGE DOWN"),
+        Key::Home => K::Text("HOME"),
+        Key::End => K::Text("END"),
+        Key::Insert => K::Text("INSERT"),
+        Key::Delete => K::Text("DELETE"),
+        other => K::Text(other.symbol_or_name()),
+    }
+}
+
+/// A shortcut's combinations as shown now: its current bindings for
+/// editable shortcuts, its built-in display otherwise.
+pub(crate) fn shortcut_combos(s: &Shortcut, mac: bool, overrides: &crate::keybinds::KeybindOverrides) -> Vec<Vec<KeyToken>> {
+    if s.binds.is_empty() {
+        return s.combos.iter().map(|c| c.to_vec()).collect();
+    }
+    s.binds.iter().flat_map(|id| current_bindings(id, mac, overrides).iter().map(binding_tokens).collect::<Vec<_>>()).collect()
+}
+
+/// The shortcuts the command palette lists: name, action and keys. Those with
+/// one action each, but for what the palette can't do or does itself.
+pub(super) fn commands(overrides: &crate::keybinds::KeybindOverrides) -> impl Iterator<Item = (&'static str, Action, String)> + '_ {
+    groups(MAC).flat_map(|(_, list)| list).filter_map(move |s| {
+        let [id] = s.binds else { return None };
+        let act = spec(id)?.action;
+        let keys = shortcut_combos(s, MAC, overrides).iter().map(|c| hint(c, MAC)).collect::<Vec<_>>().join(", ");
+        (!matches!(act, Action::Commands | Action::AnswerCall | Action::CloseWindow | Action::Settings)).then_some((s.label, act, keys))
     })
+}
+
+/// A mouse side button goes back / forward through history, unless a keybind
+/// owns that button.
+fn mouse_history_action(button: egui::PointerButton, bound: impl FnOnce(u32) -> bool) -> Option<Action> {
+    let (vk, act) = match button {
+        egui::PointerButton::Extra1 => (crate::hotkey::MOUSE_BACK, Action::Back),
+        egui::PointerButton::Extra2 => (crate::hotkey::MOUSE_FORWARD, Action::Forward),
+        _ => return None,
+    };
+    (!bound(vk)).then_some(act)
+}
+
+/// The app-wide action for a key press, with the recorded shortcuts first:
+/// a changed shortcut replaces its built-in one, and one switched off has
+/// none. Never with Alt held unless the shortcut says so, so AltGr letters
+/// still type and the text box keeps Ctrl's text-editing keys on macOS.
+pub(crate) fn action_with(key: Key, m: Modifiers, mac: bool, overrides: &crate::keybinds::KeybindOverrides) -> Option<Action> {
+    for s in SPECS {
+        if let Some(Some(b)) = overrides.get(s.id) {
+            if b.matches(key, m) {
+                return Some(s.action);
+            }
+        }
+    }
+    SPECS
+        .iter()
+        .filter(|s| !overrides.contains_key(s.id))
+        .find(|s| s.defaults.iter().any(|d| d.on.matches(mac) && d.matches(key, m)))
+        .map(|s| s.action)
+}
+
+/// The app-wide action for a key press with the built-in shortcuts.
+#[cfg(test)]
+pub(crate) fn action(key: Key, m: Modifiers, mac: bool) -> Option<Action> {
+    action_with(key, m, mac, &crate::keybinds::KeybindOverrides::new())
 }
 
 /// The next of Discord's zoom levels up or down from `current` (the sign of
@@ -245,7 +580,7 @@ const COMBOS_DIM: &str = "keyboard_combos_dim";
 /// Whether a dialog other than Keyboard Combos is up. Every RustCord dialog
 /// dims the whole window with a layer of its own, so its covering layer
 /// (as of the last frame) is enough: no list of dialogs to keep up to date.
-fn other_dialog_up(ctx: &egui::Context) -> bool {
+pub(super) fn other_dialog_up(ctx: &egui::Context) -> bool {
     let screen = ctx.screen_rect().shrink(1.0);
     let combos_dim = egui::Id::new(COMBOS_DIM);
     ctx.memory(|m| {
@@ -262,10 +597,202 @@ fn other_dialog_up(ctx: &egui::Context) -> bool {
 const ARROW_KEYS: [Key; 4] = [Key::ArrowLeft, Key::ArrowDown, Key::ArrowUp, Key::ArrowRight];
 
 impl RustCord {
+    /// The channels the navigation keys step through in a place (a server,
+    /// the Favourites server, or Home's DMs), top to bottom as its list shows
+    /// them: text channels and joined threads, a folded category's only while
+    /// unread or open. The open channel counts whatever its kind.
+    pub(crate) fn nav_channels(&self, place: Option<Id>) -> Vec<Id> {
+        use crate::store::ChannelRow;
+        let open = |id: Id| Some(id) == self.current_channel;
+        let text = |id: Id| open(id) || self.store.channels.get(&id).is_some_and(|c| channel_kind::is_text(c.kind));
+        let shown = |id: Id, category: Option<Id>| {
+            !category.is_some_and(|p| self.collapsed.contains(&p)) || open(id) || self.store.is_unread(id) || self.store.mentions(id) > 0
+        };
+        match place {
+            None => self.dms_shown(),
+            Some(FAVORITES) => self.store.favorite_channels().into_iter().filter(|f| !f.category && text(f.id)).map(|f| f.id).collect(),
+            Some(g) => self
+                .store
+                .channel_rows(g)
+                .into_iter()
+                .filter_map(|r| match r {
+                    ChannelRow::Channel { id, parent, .. } => (text(id) && self.store.can_open_unasked(id) && shown(id, parent)).then_some(id),
+                    ChannelRow::Thread { id, category, .. } => shown(id, category).then_some(id),
+                    ChannelRow::Category { .. } | ChannelRow::Pinned => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether Home's Friends page is what's open.
+    fn on_friends(&self) -> bool {
+        self.current_guild.is_none() && self.current_channel.is_none() && !self.requests_open && self.store_page.is_none()
+    }
+
+    /// Opens a channel of `place` for the navigation keys, or Home's Friends
+    /// page (`None`).
+    fn nav_to(&mut self, place: Option<Id>, channel: Option<Id>) {
+        self.guild_pages.open = None;
+        self.current_guild = place;
+        self.select_channel(channel);
+        if channel.is_none() {
+            self.friends_open = true;
+            self.requests_open = false;
+            self.store_page = None;
+            // Home (and the next start) comes back to Friends, as in Discord.
+            self.last_channel.remove(&None);
+        }
+    }
+
+    /// Discord's Alt + ↑ / ↓: the channel above or below the open one, round
+    /// the list (Home's starts with Friends, then your DMs).
+    fn step_channel(&mut self, down: bool) {
+        let place = self.current_guild;
+        let mut list: Vec<Option<Id>> = Vec::new();
+        if place.is_none() {
+            list.push(None);
+        }
+        list.extend(self.nav_channels(place).into_iter().map(Some));
+        let n = list.len();
+        if n == 0 {
+            return;
+        }
+        let at = if self.on_friends() { Some(0) } else { self.current_channel.and_then(|c| list.iter().position(|x| *x == Some(c))) };
+        let next = match (at, down) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        if at != Some(next) {
+            self.nav_to(place, list[next]);
+        }
+    }
+
+    /// The servers as the rail shows them: the ones in no folder on top,
+    /// then each folder's.
+    fn rail_guilds(&self) -> Vec<Id> {
+        let in_folders: Vec<Id> = self.store.folders.iter().flat_map(|f| f.guild_ids.iter().copied()).filter(|g| self.store.guilds.contains_key(g)).collect();
+        let placed: HashSet<Id> = in_folders.iter().copied().collect();
+        let mut order: Vec<Id> = self.store.guild_order.iter().copied().filter(|g| !placed.contains(g)).collect();
+        order.extend(in_folders);
+        order
+    }
+
+    /// The rail's places top to bottom: Home (`None`), the Favourites server
+    /// if it shows, then the servers.
+    fn rail_places(&self) -> Vec<Option<Id>> {
+        let mut places = vec![None];
+        if self.store.has_favorites_server() {
+            places.push(Some(FAVORITES));
+        }
+        places.extend(self.rail_guilds().into_iter().map(Some));
+        places
+    }
+
+    /// Discord's Ctrl + Alt + ↑ / ↓: the place above or below in the rail,
+    /// round from the last server back to Home.
+    fn step_server(&mut self, down: bool) {
+        let places = self.rail_places();
+        let n = places.len();
+        let at = places.iter().position(|p| *p == self.current_guild);
+        let next = match (at, down) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        if at != Some(next) {
+            self.guild_pages.open = None;
+            self.select_guild(places[next]);
+        }
+    }
+
+    /// Discord's Alt + Shift + ↑ / ↓ (`mentions`: with Ctrl too): the next
+    /// unread channel (or one that mentions you) down or up. As Discord does:
+    /// the rest of the open place's list first, then every other place in
+    /// the rail's order (Favourites, Home, the servers) round to the open
+    /// one's start, skipping muted servers unless for mentions.
+    fn step_unread(&mut self, down: bool, mentions: bool) {
+        let here = self.current_guild;
+        let hit = |c: Id| Some(c) != self.current_channel && (self.store.mentions(c) > 0 || !mentions && self.store.is_unread(c));
+        let mut places = self.rail_places();
+        if places.len() > 1 && places[1] == Some(FAVORITES) {
+            places.swap(0, 1);
+        }
+        if !down {
+            places.reverse();
+        }
+        let start = places.iter().position(|p| *p == here).unwrap_or(0);
+        let n = places.len();
+        for k in 0..=n {
+            let place = places[(start + k) % n];
+            if place != here && place.is_some_and(|g| g != FAVORITES && !mentions && self.store.guild_muted(g)) {
+                continue;
+            }
+            let mut list = self.nav_channels(place);
+            if !down {
+                list.reverse();
+            }
+            // The open place's channels after the open one first (none when
+            // going up from a channel not in the list, as in Discord).
+            let from = match (k, self.current_channel.and_then(|c| list.iter().position(|x| *x == c))) {
+                (0, Some(i)) => i + 1,
+                (0, None) if !down => list.len(),
+                _ => 0,
+            };
+            if let Some(&c) = list[from..].iter().find(|&&c| hit(c)) {
+                self.nav_to(place, Some(c));
+                return;
+            }
+        }
+    }
+
+    /// Discord's Shift + Esc (web module 795737): the open server read when
+    /// it has unread channels (the Favourites server: its unread channels,
+    /// forums and joined threads), and its chat down to the newest message.
+    /// Nothing in DMs.
+    fn mark_server_read(&mut self) {
+        let Some(g) = self.current_guild else { return };
+        if g == FAVORITES {
+            let store = &self.store;
+            let unread = |c: Id| store.is_unread(c) || store.mentions(c) > 0;
+            let mut ids = Vec::new();
+            for f in store.favorite_channels().into_iter().filter(|f| !f.category) {
+                let Some(c) = store.channels.get(&f.id) else { continue };
+                if matches!(c.kind, channel_kind::GUILD_FORUM | channel_kind::GUILD_MEDIA) || unread(c.id) {
+                    ids.push(c.id);
+                }
+                if !channel_kind::is_thread(c.kind) {
+                    ids.extend(
+                        store
+                            .channels
+                            .values()
+                            .filter(|t| t.parent_id == Some(c.id) && channel_kind::is_thread(t.kind) && !t.archived() && store.joined_threads.contains(&t.id) && unread(t.id))
+                            .map(|t| t.id),
+                    );
+                }
+            }
+            if ids.is_empty() {
+                return;
+            }
+            self.mark_channels_read(ids);
+        } else if self.store.guild_has_unread(g) {
+            self.mark_guild_read(g);
+        } else {
+            return;
+        }
+        if let Some(ch) = self.current_channel {
+            self.scroll_to_present(ch);
+        }
+    }
+
     fn focus_search(&self, ctx: &egui::Context) {
         if self.settings_open {
             if !super::connections::dialog_open(ctx) {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("settings_search_edit")));
+                // (The Plugins page has a search of its own.)
+                let id = if self.settings_tab == crate::app::SettingsTab::Plugins { super::plugin_search::edit_id() } else { egui::Id::new("settings_search_edit") };
+                ctx.memory_mut(|m| m.request_focus(id));
             }
             return;
         }
@@ -284,7 +811,7 @@ impl RustCord {
 
     fn open_keyboard_combos(&mut self, ctx: &egui::Context) {
         self.shortcuts_open = true;
-        self.switcher = None;
+        self.close_switcher(ctx);
         // Keys belong to the dialog now, not to a text box behind it.
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {
@@ -303,6 +830,28 @@ impl RustCord {
 
     /// The app-wide keys, taken before any widget sees them. While Keyboard
     /// Combos is up it also takes Esc and the arrow keys (its dance arrows).
+    /// The channel whose message box was drawn last frame (it takes
+    /// expressions and uploads).
+    fn composer_on_screen(&self, ctx: &egui::Context) -> Option<Id> {
+        let anchor: Option<(Id, egui::Pos2, u64)> = ctx.data(|d| d.get_temp(egui::Id::new(super::chat::EXPRESSION_ANCHOR)));
+        anchor.filter(|(ch, _, pass)| Some(*ch) == self.current_channel && pass + 1 >= ctx.cumulative_pass_nr()).map(|(ch, ..)| ch)
+    }
+
+    /// Discord's Ctrl + Alt + →: from a server to Home (its last DM or
+    /// Friends); from Home to the server you were last in.
+    fn last_server_or_home(&mut self) {
+        if self.current_guild.is_some() {
+            let dm = self.last_channel.get(&None).copied().filter(|c| self.store.channels.contains_key(c));
+            self.nav_to(None, dm);
+            return;
+        }
+        let last = self.nav_back.iter().rev().filter_map(|e| e.guild).find(|g| *g != FAVORITES && self.store.guilds.contains_key(g));
+        if let Some(g) = last {
+            let channel = self.last_channel.get(&Some(g)).copied().filter(|c| self.store.channels.contains_key(c));
+            self.nav_to(Some(g), channel);
+        }
+    }
+
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if let Some(since) = self.zoom_unsaved {
             let left = ZOOM_SAVE_DELAY.saturating_sub(since.elapsed());
@@ -313,8 +862,41 @@ impl RustCord {
                 ctx.request_repaint_after(left);
             }
         }
+        // While Settings records a shortcut, its keys belong to the recorder.
+        if self.settings_open && crate::keybinds::recording(ctx).is_some() {
+            return;
+        }
         let signed_in = self.screen == Screen::Main && self.captcha.is_none();
         let combos = self.shortcuts_open;
+        let keybinds = &self.prefs.keybinds;
+        // (A Custom Keybind answers in any app, this window too.)
+        let global = |key: Key, m: Modifiers| {
+            crate::keybinds::Binding::from_key(key, m).and_then(|b| b.virtual_key()).is_some_and(|(vk, mods)| crate::hotkey::is_toggle(vk, mods))
+        };
+        // The chat keys count only while the chat is what's in front (looked
+        // into only when one of their keys went down).
+        let chat_key = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { key, modifiers, pressed: true, .. } if action_with(*key, *modifiers, MAC, keybinds).is_some_and(|a| a.chat_only())))
+        });
+        // Ctrl + Enter is left alone unless a call is ringing, and then too
+        // while it's what sends the message being written.
+        let ringing = self.incoming_call().is_some();
+        let writing = ringing
+            && self.prefs.ctrl_enter_send
+            && ctx.memory(|m| m.focused()).is_some_and(|f| {
+                let on = |ch: &Id| f == super::translate_send::composer_id(*ch);
+                self.drafts.iter().any(|(ch, d)| !d.trim().is_empty() && on(ch)) || self.uploads.iter().any(|(ch, u)| !u.is_empty() && on(ch))
+            });
+        let chat_free = chat_key
+            && signed_in
+            && !combos
+            && self.current_channel.is_some()
+            && self.switcher.is_none()
+            && !self.settings_open
+            && self.context_menu.is_none()
+            && !self.onboarding_covers_chat()
+            && !ctx.memory(|m| m.any_popup_open())
+            && !other_dialog_up(ctx);
         let mut close_combos = false;
         let mut actions = Vec::new();
         ctx.input_mut(|i| {
@@ -326,7 +908,10 @@ impl RustCord {
                     close_combos |= *pressed && *key == Key::Escape;
                     return false;
                 }
-                let Some(act) = action(*key, *modifiers, MAC).filter(|a| signed_in || !a.signed_in_only()) else {
+                let Some(act) = action_with(*key, *modifiers, MAC, keybinds)
+                    .filter(|_| !global(*key, *modifiers))
+                    .filter(|a| (signed_in || !a.signed_in_only()) && (chat_free || !a.chat_only()) && (*a != Action::AnswerCall || (ringing && !(writing && *key == Key::Enter))))
+                else {
                     return true;
                 };
                 if *pressed && (!*repeat || act.repeats()) {
@@ -335,52 +920,153 @@ impl RustCord {
                 false
             });
         });
+        // The mouse's side buttons go back and forward, as in Discord's app,
+        // unless one is a keybind (Push-to-Talk, Toggle Mute, …).
+        if signed_in {
+            ctx.input(|i| {
+                for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
+                    if i.pointer.button_pressed(button) {
+                        actions.extend(mouse_history_action(button, crate::hotkey::is_bound));
+                    }
+                }
+            });
+        }
         if close_combos {
             self.shortcuts_open = false;
         }
         for act in actions {
-            match act {
-                Action::Reload => self.refresh(ctx),
-                Action::QuickSwitcher => {
-                    if self.switcher.is_some() {
-                        self.switcher = None;
-                    } else if !other_dialog_up(ctx) {
-                        self.shortcuts_open = false;
-                        self.open_switcher(ctx);
-                    }
-                }
-                Action::Settings => {
-                    if self.settings_open {
-                        self.close_settings(ctx);
-                    } else if !other_dialog_up(ctx) {
-                        self.shortcuts_open = false;
-                        self.switcher = None;
-                        self.settings_open = true;
-                    }
-                }
-                Action::Combos => {
-                    if self.shortcuts_open {
-                        self.shortcuts_open = false;
-                    } else {
-                        self.open_keyboard_combos(ctx);
-                    }
-                }
-                Action::Search => self.focus_search(ctx),
-                Action::Back | Action::Forward => {
-                    if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
-                        self.navigate_history(act == Action::Forward);
-                    }
-                }
-                Action::ZoomIn => self.zoom_to(ctx, zoom_step(self.prefs.zoom, 0.1)),
-                Action::ZoomOut => self.zoom_to(ctx, zoom_step(self.prefs.zoom, -0.1)),
-                Action::ZoomReset => self.zoom_to(ctx, 1.0),
-                Action::Mute => self.toggle_self_mute(),
-                Action::Deafen => self.toggle_self_deaf(),
-                Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            }
+            self.run_action(ctx, act);
         }
         if self.zoom_unsaved.is_some() {
             ctx.request_repaint_after(ZOOM_SAVE_DELAY);
+        }
+    }
+
+    /// Do what a shortcut (or its entry in the command palette) stands for.
+    pub(super) fn run_action(&mut self, ctx: &egui::Context, act: Action) {
+        match act {
+            Action::Reload => self.refresh(ctx),
+            Action::QuickSwitcher => {
+                if self.switcher.is_some() {
+                    self.close_switcher(ctx);
+                } else if !other_dialog_up(ctx) {
+                    self.shortcuts_open = false;
+                    self.open_switcher(ctx);
+                }
+            }
+            Action::Commands => {
+                if self.switcher.as_ref().is_some_and(|s| s.commands()) {
+                    self.close_switcher(ctx);
+                } else if !other_dialog_up(ctx) {
+                    self.shortcuts_open = false;
+                    self.open_commands(ctx);
+                }
+            }
+            Action::Settings => {
+                if self.settings_open {
+                    self.close_settings(ctx);
+                } else if !other_dialog_up(ctx) {
+                    self.shortcuts_open = false;
+                    self.close_switcher(ctx);
+                    self.settings_open = true;
+                }
+            }
+            Action::Combos => {
+                if self.shortcuts_open {
+                    self.shortcuts_open = false;
+                } else {
+                    self.open_keyboard_combos(ctx);
+                }
+            }
+            Action::Search => self.focus_search(ctx),
+            Action::Back | Action::Forward => {
+                if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
+                    self.navigate_history(act == Action::Forward);
+                }
+            }
+            Action::Server(down) | Action::Channel(down) | Action::Unread(down) | Action::Mention(down) => {
+                if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
+                    match act {
+                        Action::Server(_) => self.step_server(down),
+                        Action::Channel(_) => self.step_channel(down),
+                        _ => self.step_unread(down, matches!(act, Action::Mention(_))),
+                    }
+                }
+            }
+            Action::ZoomIn => self.zoom_to(ctx, zoom_step(self.prefs.zoom, 0.1)),
+            Action::ZoomOut => self.zoom_to(ctx, zoom_step(self.prefs.zoom, -0.1)),
+            Action::ZoomReset => self.zoom_to(ctx, 1.0),
+            Action::Mute => self.toggle_self_mute(),
+            Action::Deafen => self.toggle_self_deaf(),
+            Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::Page(down) => {
+                if let Some(ch) = self.current_channel {
+                    super::chat::page_chat(ctx, ch, if down { -1.0 } else { 1.0 });
+                }
+            }
+            Action::MarkServerRead => self.mark_server_read(),
+            Action::Pins => {
+                if let Some(ch) = self.current_channel {
+                    self.toggle_pins(ch);
+                }
+            }
+            Action::Members => {
+                if let Some(ch) = self.current_channel {
+                    self.toggle_member_list(ch);
+                }
+            }
+            Action::Expression(tab) => {
+                if let Some(ch) = self.composer_on_screen(ctx) {
+                    let anchor: Option<(Id, egui::Pos2, u64)> = ctx.data(|d| d.get_temp(egui::Id::new(super::chat::EXPRESSION_ANCHOR)));
+                    if let Some((_, at, _)) = anchor {
+                        self.toggle_expression(ch, tab, at);
+                    }
+                }
+            }
+            Action::OldestUnread => {
+                if let Some(ch) = self.current_channel {
+                    self.jump_to_new(ch);
+                }
+            }
+            Action::Upload => {
+                if let Some(ch) = self.composer_on_screen(ctx) {
+                    self.pick_files(ch);
+                }
+            }
+            Action::CopyChannelLink => {
+                if let Some(c) = self.current_channel.and_then(|c| self.store.channels.get(&c)) {
+                    let g = c.guild_id.map_or_else(|| "@me".to_string(), |g| g.to_string());
+                    ctx.copy_text(format!("https://discord.com/channels/{g}/{}", c.id));
+                }
+            }
+            Action::CreateServer => {
+                if !other_dialog_up(ctx) && self.switcher.is_none() {
+                    self.shortcuts_open = false;
+                    self.open_add_server();
+                }
+            }
+            Action::Soundboard => {
+                let button: Option<Rect> = ctx.data(|d| d.get_temp(egui::Id::new(super::soundboard::BUTTON_RECT)));
+                if let Some(r) = button.filter(|_| self.voice.is_some()) {
+                    self.toggle_soundboard(r);
+                }
+            }
+            Action::AnswerCall => {
+                if let Some(ch) = self.incoming_call() {
+                    self.accept_call(ch);
+                }
+            }
+            Action::CurrentCall => {
+                if self.voice.is_some() && !other_dialog_up(ctx) {
+                    self.open_call_view();
+                }
+            }
+            Action::LastServer => {
+                if !other_dialog_up(ctx) && self.switcher.is_none() {
+                    self.last_server_or_home();
+                }
+            }
+            Action::Help => ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com")),
         }
     }
 
@@ -428,11 +1114,11 @@ impl RustCord {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 let header_h = combos_header(ui, &t, w);
-                let body = layout_groups(ui, &t, w);
+                let body = layout_groups(ui, &t, w, &self.prefs.keybinds);
                 // Fixed, not "what's left": an area's first frame is laid out
                 // in egui's small default size, which would otherwise stick.
                 let list_h = body.1.min(max_h - header_h).max(120.0);
-                egui::ScrollArea::vertical()
+                crate::ui::scroll::vertical()
                     .id_salt("keyboard_combos_scroll")
                     .min_scrolled_height(list_h)
                     .max_height(list_h)
@@ -466,15 +1152,11 @@ fn sprite_uri(name: &str) -> String {
     format!("bytes://keyboard-combos-{name}.svg")
 }
 
-fn semibold(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()))
-}
-
 /// Title, subtitle and dance arrows; returns their height.
 fn combos_header(ui: &mut Ui, t: &Theme, w: f32) -> f32 {
     let sub = ui.fonts(|f| {
         let mut job = egui::text::LayoutJob::single_section(
-            "Master these to be the greatest Discord Discord Revolution player".into(),
+            crate::i18n::tr("Master these to be the greatest Discord Discord Revolution player").into(),
             egui::TextFormat { font_id: FontId::proportional(16.0), color: t.text_normal, line_height: Some(20.0), ..Default::default() },
         );
         job.wrap.max_width = w - 80.0;
@@ -482,7 +1164,7 @@ fn combos_header(ui: &mut Ui, t: &Theme, w: f32) -> f32 {
     });
     let h = 59.0 + sub.size().y + 21.0;
     let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let title = ui.painter().layout_no_wrap("Keyboard Combos".into(), FontId::proportional(26.0), t.header_primary);
+    let title = ui.painter().layout_no_wrap(crate::i18n::tr("Keyboard Combos").into(), FontId::proportional(26.0), t.header_primary);
     let title_w = title.size().x;
     ui.painter().galley(pos2(r.left() + 40.0, r.top() + 37.0 - title.size().y / 2.0), title, t.header_primary);
     paint_combo(ui, t, pos2(r.left() + 40.0 + title_w + 20.0, r.top() + 25.0), COMBOS_TOGGLE);
@@ -537,7 +1219,7 @@ fn key_width(ui: &Ui, k: KeyToken) -> f32 {
     if is_arrow(k) && !MAC {
         return 24.0;
     }
-    let text = ui.fonts(|f| f.layout_no_wrap(key_text(k, MAC).into(), semibold(12.0), Color32::WHITE).size().x);
+    let text = ui.fonts(|f| f.layout_no_wrap(key_text(k, MAC).into(), bold_font(12.0), Color32::WHITE).size().x);
     (text + 14.0).max(14.0)
 }
 
@@ -572,7 +1254,7 @@ fn paint_combo(ui: &Ui, t: &Theme, at: egui::Pos2, combo: &[KeyToken]) {
                 .rotate(turn, vec2(0.5, 0.5))
                 .paint_at(ui, Rect::from_min_size(pos2(r.left() + 7.0, r.top() + 4.0), vec2(10.0, 10.0)));
         } else {
-            p.text(pos2(r.center().x, r.top() + 10.0), Align2::CENTER_CENTER, key_text(k, MAC), semibold(12.0), t.interactive_active);
+            p.text(pos2(r.center().x, r.top() + 10.0), Align2::CENTER_CENTER, key_text(k, MAC), bold_font(12.0), t.interactive_active);
         }
         x += kw + 3.0;
     }
@@ -608,12 +1290,13 @@ fn grid_widths(avail: f32, widest: &[f32]) -> Vec<f32> {
 
 struct Card {
     label: std::sync::Arc<egui::Galley>,
-    combos: &'static [&'static [KeyToken]],
+    combos: Vec<Vec<KeyToken>>,
     rect: Rect,
 }
 
 struct Group {
     heading: std::sync::Arc<egui::Galley>,
+    note: Option<std::sync::Arc<egui::Galley>>,
     top: f32,
     cards: Vec<Card>,
     bottom: f32,
@@ -621,11 +1304,11 @@ struct Group {
 
 /// Positions (from the list's top left) of every group and card, and the
 /// list's height.
-fn layout_groups(ui: &Ui, t: &Theme, w: f32) -> (Vec<Group>, f32) {
+fn layout_groups(ui: &Ui, t: &Theme, w: f32, bindings: &crate::keybinds::KeybindOverrides) -> (Vec<Group>, f32) {
     let avail = w - 48.0;
     let label_job = |text: &str, wrap: f32| {
         let mut job = egui::text::LayoutJob::single_section(
-            text.into(),
+            crate::i18n::tr(text).into(),
             egui::TextFormat { font_id: FontId::proportional(14.0), color: t.text_normal, line_height: Some(18.0), ..Default::default() },
         );
         job.wrap.max_width = wrap;
@@ -635,14 +1318,19 @@ fn layout_groups(ui: &Ui, t: &Theme, w: f32) -> (Vec<Group>, f32) {
     let mut y = 0.0;
     for (name, list) in groups(MAC) {
         let top = y;
-        let heading = ui.painter().layout_no_wrap(name.into(), semibold(20.0), t.header_primary);
+        let heading = ui.painter().layout_no_wrap(crate::i18n::tr(name).into(), bold_font(20.0), t.header_primary);
         y += 24.0 + 24.0 + 8.0 + 8.0;
+        let note = group_note(name).map(|n| ui.painter().layout(crate::i18n::tr(n).into(), FontId::proportional(14.0), t.text_muted, avail));
+        if let Some(n) = &note {
+            y += n.size().y + 4.0;
+        }
         let n = grid_columns(avail);
         let widest: Vec<f32> = (0..n)
             .map(|c| {
                 list.iter().skip(c).step_by(n).map(|s| {
                     let label = ui.fonts(|f| f.layout_job(label_job(s.label, f32::INFINITY)).size().x);
-                    let keys = s.combos.iter().map(|combo| combo_width(ui, combo)).fold(0.0, f32::max);
+                    let combos = shortcut_combos(s, MAC, bindings);
+                    let keys = combos.iter().map(|combo| combo_width(ui, combo)).fold(0.0, f32::max);
                     label.max(keys) + 24.0
                 })
                 .fold(0.0, f32::max)
@@ -655,8 +1343,9 @@ fn layout_groups(ui: &Ui, t: &Theme, w: f32) -> (Vec<Group>, f32) {
             let mut row_cards = Vec::new();
             for (c, s) in row.iter().enumerate() {
                 let label = ui.fonts(|f| f.layout_job(label_job(s.label, widths[c] - 24.0)));
-                let h = 12.0 + label.size().y + 8.0 + 31.0 * s.combos.len() as f32 + 12.0;
-                row_cards.push(Card { label, combos: s.combos, rect: Rect::from_min_size(pos2(x, y), vec2(widths[c], h)) });
+                let combos = shortcut_combos(s, MAC, bindings);
+                let h = 12.0 + label.size().y + 8.0 + 31.0 * combos.len() as f32 + 12.0;
+                row_cards.push(Card { label, combos, rect: Rect::from_min_size(pos2(x, y), vec2(widths[c], h)) });
                 x += widths[c] + 24.0;
             }
             // Grid rows stretch their cards to the tallest.
@@ -670,7 +1359,7 @@ fn layout_groups(ui: &Ui, t: &Theme, w: f32) -> (Vec<Group>, f32) {
         // The last row's gap becomes the grid's 8 px padding, then the
         // group's 24 px.
         y += 8.0;
-        out.push(Group { heading, top, cards, bottom: y });
+        out.push(Group { heading, note, top, cards, bottom: y });
         y += 1.0;
     }
     (out, y - 1.0)
@@ -683,6 +1372,9 @@ fn paint_groups(ui: &mut Ui, t: &Theme, w: f32, (groups, h): (Vec<Group>, f32)) 
     for (i, g) in groups.into_iter().enumerate() {
         let heading_h = g.heading.size().y;
         ui.painter().galley(pos2(24.0, g.top + 36.0 - heading_h / 2.0) + o, g.heading, t.header_primary);
+        if let Some(n) = g.note {
+            ui.painter().galley(pos2(24.0, g.top + 52.0) + o, n, t.text_muted);
+        }
         for card in g.cards {
             let cr = card.rect.translate(o);
             ui.painter().rect_filled(cr, 8.0, overlay(0.08));
@@ -703,6 +1395,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn side_mouse_buttons_navigate_history() {
+        use egui::PointerButton::{Extra1, Extra2, Primary, Secondary};
+        assert_eq!(mouse_history_action(Extra1, |_| false), Some(Action::Back));
+        assert_eq!(mouse_history_action(Extra2, |_| false), Some(Action::Forward));
+        assert_eq!(mouse_history_action(Extra1, |vk| vk == crate::hotkey::MOUSE_BACK), None);
+        assert_eq!(mouse_history_action(Extra2, |vk| vk == crate::hotkey::MOUSE_FORWARD), None);
+        assert_eq!(mouse_history_action(Primary, |_| false), None);
+        assert_eq!(mouse_history_action(Secondary, |_| false), None);
+    }
+
+    #[test]
     fn keys_are_written_the_platform_way() {
         assert_eq!(key_text(K::Mod, false), "CTRL");
         assert_eq!(key_text(K::Mod, true), "⌘");
@@ -721,6 +1424,74 @@ mod tests {
         assert_eq!(find(false), [&[K::Alt, K::Left][..]]);
         assert_eq!(find(true), [&[K::Mod, K::Text("[")][..]]);
         assert!(groups(false).flat_map(|(_, l)| l).all(|s| s.label != "Close the window"));
+    }
+
+    #[test]
+    fn recorded_shortcuts_replace_the_built_in_ones() {
+        use crate::keybinds::{Binding, KeybindOverrides};
+        let ctrl = Modifiers { command: true, ..Default::default() };
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let mut overrides = KeybindOverrides::new();
+        // Mute on Ctrl + M instead of Ctrl + Shift + M.
+        overrides.insert("mute".into(), Some(Binding { key: "M".into(), modifier: true, alt: false, shift: false }));
+        assert_eq!(action_with(Key::M, ctrl, false, &overrides), Some(Action::Mute));
+        assert_eq!(action_with(Key::M, Modifiers { shift: true, ..ctrl }, false, &overrides), None);
+        // A shortcut switched off doesn't answer.
+        overrides.insert("deafen".into(), None);
+        assert_eq!(action_with(Key::D, Modifiers { shift: true, ..ctrl }, false, &overrides), None);
+        // A recorded shortcut wins over another shortcut's built-in combination.
+        overrides.insert("reload".into(), Some(Binding { key: "P".into(), modifier: true, alt: false, shift: false }));
+        assert_eq!(action_with(Key::P, ctrl, false, &overrides), Some(Action::Reload));
+        // The built-in ones that weren't changed still work.
+        assert_eq!(action_with(Key::K, ctrl, false, &overrides), Some(Action::QuickSwitcher));
+        assert_eq!(action_with(Key::ArrowUp, alt, false, &overrides), Some(Action::Channel(false)));
+    }
+
+    #[test]
+    fn resetting_a_shortcut_takes_its_combination_back() {
+        use crate::keybinds::{Binding, KeybindOverrides};
+        let ctrl = |key: &str, shift| Some(Binding { key: key.into(), modifier: true, alt: false, shift });
+        // Search moved to Ctrl + J, Pins took Ctrl + F and Settings Ctrl + P.
+        let mut overrides = KeybindOverrides::from([
+            ("search".to_string(), ctrl("J", false)),
+            ("pins".to_string(), ctrl("F", false)),
+            ("settings".to_string(), ctrl("P", false)),
+            ("mute".to_string(), ctrl("Q", true)),
+        ]);
+        reset(&mut overrides, false, &["search"]);
+        assert_eq!(overrides.keys().collect::<Vec<_>>(), ["mute"]);
+        let press = |key| action_with(key, Modifiers { ctrl: true, command: true, ..Default::default() }, false, &overrides);
+        assert_eq!(press(Key::F), Some(Action::Search));
+        assert_eq!(press(Key::P), Some(Action::Pins));
+        assert_eq!(press(Key::Comma), Some(Action::Settings));
+    }
+
+    #[test]
+    fn keybinds_follow_the_platform_and_spot_conflicts() {
+        use crate::keybinds::{Binding, KeybindOverrides};
+        let mut overrides = KeybindOverrides::new();
+        // Ctrl + K is already QuickSwitcher's; Ctrl + Shift + M is Mute's,
+        // and switching Mute off frees it again.
+        let ctrl_k = Binding { key: "K".into(), modifier: true, alt: false, shift: false };
+        let ctrl_shift_m = Binding { key: "M".into(), modifier: true, alt: false, shift: true };
+        assert!(conflicts(&overrides, false, "deafen", &ctrl_k) || conflicts(&overrides, false, "deafen", &ctrl_shift_m));
+        assert!(!conflicts(&overrides, false, "quick_switcher", &ctrl_k));
+        assert!(conflicts(&overrides, false, "deafen", &ctrl_shift_m));
+        overrides.insert("mute".into(), None);
+        assert!(current_bindings("mute", false, &overrides).is_empty());
+        assert!(!conflicts(&overrides, false, "deafen", &ctrl_shift_m));
+        // Reload answers with Shift held too; Ctrl + I opens the inbox; Ctrl + A selects all.
+        for (key, shift) in [(Key::R, true), (Key::I, false), (Key::A, false)] {
+            let taken = Binding { key: key.name().into(), modifier: true, alt: false, shift };
+            assert!(conflicts(&overrides, false, "deafen", &taken), "{key:?}");
+        }
+        // Defaults follow the platform: Back is Alt + Left off macOS, ⌘ [ on it.
+        assert_eq!(current_bindings("back", false, &overrides), vec![Binding { key: "Left".into(), modifier: false, alt: true, shift: false }]);
+        assert_eq!(current_bindings("back", true, &overrides), vec![Binding { key: "OpenBracket".into(), modifier: true, alt: false, shift: false }]);
+        // A recorded combination shows as its keycaps.
+        overrides.insert("mute".into(), Some(Binding { key: "M".into(), modifier: true, alt: false, shift: false }));
+        let row = groups(false).flat_map(|(_, l)| l).find(|s| s.binds.len() == 1 && s.binds[0] == "mute").unwrap();
+        assert_eq!(shortcut_combos(row, false, &overrides), vec![vec![K::Mod, K::Text("M")]]);
     }
 
     #[test]
@@ -763,6 +1534,28 @@ mod tests {
         assert_eq!(action(Key::K, ctrl_mac, true), None);
         assert_eq!(action(Key::K, altgr, false), None);
         assert_eq!(action(Key::ArrowLeft, altgr, false), None);
+        // Discord's channel and server keys (off macOS, where Alt + arrows edit text).
+        assert_eq!(action(Key::ArrowUp, alt, false), Some(Action::Channel(false)));
+        assert_eq!(action(Key::ArrowDown, alt, false), Some(Action::Channel(true)));
+        assert_eq!(action(Key::ArrowDown, Modifiers { shift: true, ..alt }, false), Some(Action::Unread(true)));
+        assert_eq!(action(Key::ArrowUp, altgr, false), Some(Action::Server(false)));
+        assert_eq!(action(Key::ArrowDown, Modifiers { shift: true, ..altgr }, false), Some(Action::Mention(true)));
+        assert_eq!(action(Key::ArrowDown, alt, true), None);
+    }
+
+    #[test]
+    fn chat_keys_like_discord() {
+        for mac in [false, true] {
+            assert_eq!(action(Key::PageUp, Modifiers::NONE, mac), Some(Action::Page(false)));
+            assert_eq!(action(Key::PageDown, Modifiers::NONE, mac), Some(Action::Page(true)));
+            assert_eq!(action(Key::Escape, Modifiers::SHIFT, mac), Some(Action::MarkServerRead));
+            // Plain Esc stays the chat box's and the menus'; Shift + Page Up
+            // is Discord's "Jump to oldest unread message".
+            assert_eq!(action(Key::Escape, Modifiers::NONE, mac), None);
+            assert_eq!(action(Key::PageUp, Modifiers::SHIFT, mac), Some(Action::OldestUnread));
+            assert_eq!(action(Key::Escape, Modifiers { shift: true, command: true, ctrl: !mac, mac_cmd: mac, ..Default::default() }, mac), None);
+        }
+        assert!(Action::Page(true).chat_only() && Action::MarkServerRead.chat_only() && !Action::Search.chat_only());
     }
 
     #[test]

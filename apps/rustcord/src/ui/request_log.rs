@@ -6,10 +6,11 @@
 //! Recording lives in `discord::reqlog` and only runs while the experiment
 //! is on; the log is in memory only.
 
+use super::button::{Button, Look, Size};
 use crate::app::RustCord;
-use crate::style::{medium, overlay, Theme};
+use crate::style::{bold_font, medium, overlay, Theme};
 use discord::reqlog::{self, Entry, Kind};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Order, Rect, RichText, Sense, Stroke, TextEdit, Ui};
 use std::time::Duration;
 
 const GREEN: Color32 = Color32::from_rgb(0x23, 0xa5, 0x5a);
@@ -30,10 +31,6 @@ impl Default for RequestLog {
     fn default() -> Self {
         Self { open: false, filter: String::new(), api: true, media: false, paused: None }
     }
-}
-
-fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(crate::style::BOLD.into()))
 }
 
 fn size(bytes: u64) -> String {
@@ -111,7 +108,7 @@ impl RustCord {
             spread: 0.0,
             color: Color32::from_black_alpha(140),
         });
-        egui::Window::new(RichText::new("Request Log").font(semibold(16.0)).color(t.header_primary))
+        egui::Window::new(RichText::new(crate::i18n::tr("Request Log")).font(bold_font(16.0)).color(t.header_primary))
             .id(egui::Id::new("request_log"))
             .order(Order::Tooltip)
             .open(&mut open)
@@ -145,11 +142,11 @@ impl RustCord {
                 if i > 0 {
                     ui.add_space(14.0);
                 }
-                ui.label(RichText::new(value.to_string()).font(semibold(15.0)).color(color));
-                ui.label(RichText::new(label).size(13.0).color(t.text_muted));
+                ui.label(RichText::new(value.to_string()).font(bold_font(15.0)).color(color));
+                ui.label(RichText::new(crate::i18n::tr(label)).size(13.0).color(t.text_muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("last minute").size(13.0).color(t.text_muted));
+                ui.label(RichText::new(crate::i18n::tr("last minute")).size(13.0).color(t.text_muted));
             });
         });
         ui.add_space(6.0);
@@ -175,13 +172,15 @@ impl RustCord {
         // ---- filter, kinds, pause, clear ----
         let mut clear = false;
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut st.filter).hint_text("Filter by method, path or status").desired_width(260.0));
+            ui.add(TextEdit::singleline(&mut st.filter).hint_text(crate::i18n::tr("Filter by method, path or status")).desired_width(260.0));
             ui.checkbox(&mut st.api, "API");
-            ui.checkbox(&mut st.media, "Pictures & media");
+            ui.checkbox(&mut st.media, crate::i18n::tr("Pictures & media"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                clear = ui.button("Clear").on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                clear = Button::secondary("Clear").size(Size::Sm).show(ui, t).clicked();
+                // Pausing is a toggle: the blurple button while paused.
                 let paused = st.paused.is_some();
-                if ui.selectable_label(paused, if paused { "Paused" } else { "Pause" }).clicked() {
+                let (look, label) = if paused { (Look::Primary, "Paused") } else { (Look::Secondary, "Pause") };
+                if Button::new(look, label).size(Size::Sm).show(ui, t).clicked() {
                     st.paused = if paused { None } else { Some(reqlog::latest()) };
                 }
             });
@@ -199,13 +198,13 @@ impl RustCord {
         let (head, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
         let mut x = head.left() + 6.0;
         for (label, w) in cols {
-            ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, label, semibold(12.0), t.text_muted);
+            ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), bold_font(12.0), t.text_muted);
             x += w;
         }
-        ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, "Request", semibold(12.0), t.text_muted);
+        ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Request"), bold_font(12.0), t.text_muted);
         let mut rx = head.right() - 6.0;
         for (label, w) in right.iter().rev() {
-            ui.painter().text(pos2(rx, head.center().y), Align2::RIGHT_CENTER, *label, semibold(12.0), t.text_muted);
+            ui.painter().text(pos2(rx, head.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(label), bold_font(12.0), t.text_muted);
             rx -= w;
         }
         ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, t.border_subtle));
@@ -231,11 +230,11 @@ impl RustCord {
                 .collect();
             if rows.is_empty() {
                 ui.add_space(12.0);
-                let empty = if log.is_empty() { "Nothing yet: requests show here as RustCord sends them." } else { "No requests match." };
+                let empty = crate::i18n::tr(if log.is_empty() { "Nothing yet: requests show here as RustCord sends them." } else { "No requests match." });
                 ui.label(RichText::new(empty).size(14.0).color(t.text_muted));
                 return;
             }
-            ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW, rows.len(), |ui, range| {
+            crate::ui::scroll::vertical().auto_shrink([false, false]).show_rows(ui, ROW, rows.len(), |ui, range| {
                 for e in &rows[range] {
                     let (r, resp) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -268,14 +267,15 @@ impl RustCord {
                     rx -= right[1].1;
                     ui.painter().text(pos2(rx, y), Align2::RIGHT_CENTER, took, FontId::proportional(12.0), t.text_muted);
 
-                    let mut tip = format!("#{}  {} {}\nStatus: {}\nTook: {}", e.seq, e.method, e.target, e.status.map_or("no answer".into(), |s| s.to_string()), ms(e.took));
+                    let status = e.status.map_or(crate::i18n::tr("no answer").into(), |s| s.to_string());
+                    let mut tip = format!("#{}  {} {}\n{}\n{}", e.seq, e.method, e.target, crate::i18n::trf("Status: {status}", &[("status", &status)]), crate::i18n::trf("Took: {took}", &[("took", &ms(e.took))]));
                     if e.held >= Duration::from_millis(50) {
-                        tip.push_str(&format!("\nHeld back first: {} (rate limits / history pacing)", ms(e.held)));
+                        tip.push_str(&format!("\n{}", crate::i18n::trf("Held back first: {held} (rate limits / history pacing)", &[("held", &ms(e.held))])));
                     }
                     if let Some(note) = &e.note {
                         tip.push_str(&format!("\n{note}"));
                     }
-                    tip.push_str("\nRight-click to copy the address.");
+                    tip.push_str(&format!("\n{}", crate::i18n::tr("Right-click to copy the address.")));
                     let resp = resp.on_hover_text(tip);
                     if resp.secondary_clicked() {
                         copy = Some(e.target.clone());
@@ -285,7 +285,7 @@ impl RustCord {
         });
         if let Some(text) = copy {
             ui.ctx().copy_text(text);
-            self.toast("Copied.", false);
+            self.toast_success(crate::i18n::tr("Copied."));
         }
     }
 }
