@@ -27,20 +27,27 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same branch stops the build before it; a release's build
+  # is never stopped. (The name is written out: called from release.yml,
+  # `github.workflow` is "Release" for linux.yml and macos.yml alike, and the
+  # two would stop each other.)
+  group: macos-build-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ !inputs.tag && github.event_name == 'push' }}
+
 env:
   # The oldest macOS RustCord runs on, for Rust and the bundled C libraries alike.
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
+# Everything runs on Intel machines, which build for both. GitHub often has no Apple
+# Silicon one free: 22 of 140 jobs never got one between 2026-12-17 and 2026-12-24, and
+# each of those failed its run (1 of 58 on Intel).
 jobs:
   build:
     strategy:
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,8 +65,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The compiled dependencies, kept between runs. Only main saves them: GitHub keeps
+      # 10 GB for the whole repository, and copies from pull requests and version tags,
+      # which no other run can use, mostly pushed main's out before one could use them.
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ matrix.target }}
 
       - name: Set the version
@@ -74,20 +85,26 @@ jobs:
         # registry-url.local on Windows; without it the build has no registry.
         env:
           RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
-        run: cargo build --locked --release -p rustcord --target ${{ matrix.target }}
+        # And the Now Playing helper that goes in RustCord.app's Frameworks.
+        run: cargo build --locked --release -p rustcord -p nowplaying-mac-helper --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7
         with:
           name: rustcord-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/rustcord
+          path: |
+            target/${{ matrix.target }}/release/rustcord
+            target/${{ matrix.target }}/release/libnowplaying_mac_helper.dylib
           retention-days: 3
 
   test:
-    # Next to the builds, on Apple Silicon: the Intel build is the same code.
     # Not for a release from release.yml: the pull request's checks (ci.yml)
     # already ran the tests.
     if: inputs.version == ''
-    runs-on: macos-15
+    runs-on: macos-15-intel
+    env:
+      # Without debug information the tests build faster and their cache is smaller. A
+      # failed test still says its file and line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,13 +113,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
-        run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+        run: cargo test --locked -p discord -p nowplaying -p nowplaying-mac-helper -p rencord -p voice -p rustcord -p egui-winit
 
   package:
     needs: build
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
         with:

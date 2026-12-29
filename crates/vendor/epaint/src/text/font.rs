@@ -113,6 +113,10 @@ pub struct FontImpl {
     /// RustCord: the font's bytes and pixels per em for its own hinting.
     hinting: Option<(&'static [u8], u32, f32)>,
 
+    /// RustCord: the weight a variable font is drawn in (see
+    /// [`super::fonts::FontData::weight`]).
+    weight: Option<u16>,
+
     /// RustCord: the font's own hinting at this size, if it has any (see
     /// `super::hinted`): glyphs are then drawn from the hinted outlines. Made
     /// on the first glyph drawn, so the many fallback fonts that never draw
@@ -140,6 +144,15 @@ pub struct FontImpl {
     atlas: Arc<Mutex<TextureAtlas>>,
 }
 
+/// RustCord: a font to shape text with, in the weight it is drawn in.
+fn shaping_face(bytes: &[u8], index: u32, weight: Option<u16>) -> Option<rustybuzz::Face<'_>> {
+    let mut face = rustybuzz::Face::from_slice(bytes, index)?;
+    if let Some(weight) = weight {
+        face.set_variations(&[rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"), value: f32::from(weight) }]);
+    }
+    Some(face)
+}
+
 impl FontImpl {
     pub fn new(
         atlas: Arc<Mutex<TextureAtlas>>,
@@ -151,6 +164,7 @@ impl FontImpl {
         scale_in_pixels: f32,
         tweak: FontTweak,
         hinting: Option<(&'static [u8], u32, f32)>,
+        weight: Option<u16>,
     ) -> Self {
         assert!(scale_in_pixels > 0.0);
         assert!(pixels_per_point > 0.0);
@@ -199,6 +213,7 @@ impl FontImpl {
             kern_cache: Default::default(),
             gray,
             hinting,
+            weight,
             hinted: std::sync::OnceLock::new(),
             height_in_points: ascent - descent + line_gap,
             y_offset_in_points,
@@ -364,7 +379,7 @@ impl FontImpl {
     fn raster_glyph(&self, glyph_id: ab_glyph::GlyphId) -> Option<super::hinted::Raster> {
         use ab_glyph::Font as _;
         self.hinted
-            .get_or_init(|| self.hinting.and_then(|(bytes, index, pixels_per_em)| super::hinted::Hinted::new(bytes, index, pixels_per_em)))
+            .get_or_init(|| self.hinting.and_then(|(bytes, index, pixels_per_em)| super::hinted::Hinted::new(bytes, index, pixels_per_em, self.weight)))
             .as_ref()
             .and_then(|h| h.raster(glyph_id.0, 3.0))
             .or_else(|| {
@@ -472,24 +487,30 @@ impl FontImpl {
 
     /// RustCord: shapes a run of text the way HarfBuzz does (its letters take
     /// the forms their neighbours call for, marks go on their letters) and
-    /// draws each cluster as one picture. The clusters come in the text's
-    /// order, whichever way the script runs; `None` if the font can't be
-    /// read for shaping.
-    pub(crate) fn shape_run(&self, text: &str) -> Option<Vec<ShapedCluster>> {
+    /// draws each cluster as one picture. `before` and `after` are the text
+    /// around the run, drawn apart from it (in another font or another run);
+    /// only their nearest few characters count. The letters at the run's
+    /// ends join those as a browser joins them. The clusters come in the
+    /// text's order, whichever way the script runs; `None` if the font can't
+    /// be read for shaping.
+    pub(crate) fn shape_run(&self, text: &str, before: &str, after: &str) -> Option<Vec<ShapedCluster>> {
         use ab_glyph::Font as _;
-        let shaper = self.shaper.get_or_init(|| self.hinting.and_then(|(bytes, index, _)| rustybuzz::Face::from_slice(bytes, index)));
+        let shaper = self.shaper.get_or_init(|| self.hinting.and_then(|(bytes, index, _)| shaping_face(bytes, index, self.weight)));
         match shaper {
-            Some(face) => Some(self.shape_with(face, text)),
+            Some(face) => Some(self.shape_with(face, text, before, after)),
             // A font whose bytes aren't `'static` is read for each run.
-            None => rustybuzz::Face::from_slice(self.ab_glyph_font.font_data(), self.index).map(|face| self.shape_with(&face, text)),
+            None => shaping_face(self.ab_glyph_font.font_data(), self.index, self.weight).map(|face| self.shape_with(&face, text, before, after)),
         }
     }
 
-    fn shape_with(&self, face: &rustybuzz::Face<'_>, text: &str) -> Vec<ShapedCluster> {
+    fn shape_with(&self, face: &rustybuzz::Face<'_>, text: &str, before: &str, after: &str) -> Vec<ShapedCluster> {
         use ab_glyph::Font as _;
 
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
+        // (Read from the run outwards, a few characters each way.)
+        buffer.set_pre_context(before);
+        buffer.set_post_context(after);
         buffer.guess_segment_properties();
         let shaped = rustybuzz::shape(face, &[], buffer);
 
@@ -569,29 +590,44 @@ impl FontImpl {
         let uv_rect = match (sub_min, sub_max, min_y, max_y) {
             (Some(sub_min), Some(sub_max), Some(min_y), Some(max_y)) => {
                 // As in `allocate_glyph`: whole pixels, with room for the
-                // filter around the ink.
+                // filter around the ink. Marks stacked further than four
+                // times the font's size from the baseline ("Zalgo" text) are
+                // cut off there, so one cluster can't fill the atlas.
+                let reach = (self.scale_in_pixels * 4.0).ceil().max(64.0) as i32;
+                let (min_y, max_y) = (min_y.max(-reach), max_y.min(reach));
                 let left = (sub_min - 2).div_euclid(3);
                 let right = (sub_max + 4 + 2).div_euclid(3);
                 let glyph_width = (right - left) as usize;
-                let glyph_height = (max_y - min_y) as usize;
-                let glyph_pos = {
-                    let atlas = &mut self.atlas.lock();
-                    let (pos, image) = atlas.allocate((MARGIN_LEFT + 3 * glyph_width + MARGIN_RIGHT, glyph_height));
+                let glyph_height = (max_y - min_y).max(0) as usize;
+                let alloc_width = MARGIN_LEFT + 3 * glyph_width + MARGIN_RIGHT;
+                let mut atlas = self.atlas.lock();
+                let atlas_width = atlas.size()[0];
+                // (An image wider than the atlas would panic in `allocate`,
+                // and one taller than half of it would crowd out the rest.)
+                if glyph_height == 0 || atlas_width < alloc_width || atlas_width / 2 < glyph_height {
+                    UvRect::default()
+                } else {
+                    let (pos, image) = atlas.allocate((alloc_width, glyph_height));
                     let glyph_pos = (pos.0 + MARGIN_LEFT, pos.1);
                     // Overlapping strokes (a mark on its letter) cover as one
                     // shape would: combined as coverage first, then stored.
                     let sub_width = 3 * glyph_width;
                     let mut coverage = vec![0.0_f32; sub_width * glyph_height];
                     for (raster, dx, dy) in &rasters {
-                        let x0 = (raster.min_x + dx - 3 * left) as usize;
-                        let y0 = (raster.min_y + dy - min_y) as usize;
+                        let x0 = raster.min_x + dx - 3 * left;
+                        let y0 = raster.min_y + dy - min_y;
                         for y in 0..raster.height {
+                            // (Rows cut off above are left out.)
+                            let Ok(row) = usize::try_from(y0 + y as i32) else { continue };
+                            if glyph_height <= row {
+                                break;
+                            }
                             for x in 0..raster.width {
                                 let v = raster.coverage[y * raster.width + x];
-                                if 0.0 < v && x0 + x < sub_width {
-                                    if let Some(c) = coverage.get_mut((y0 + y) * sub_width + x0 + x) {
-                                        *c = 1.0 - (1.0 - *c) * (1.0 - v);
-                                    }
+                                let column = (x0 + x as i32) as usize;
+                                if 0.0 < v && column < sub_width {
+                                    let c = &mut coverage[row * sub_width + column];
+                                    *c = 1.0 - (1.0 - *c) * (1.0 - v);
                                 }
                             }
                         }
@@ -601,14 +637,13 @@ impl FontImpl {
                             image.set((glyph_pos.0 + i % sub_width, glyph_pos.1 + i / sub_width), c);
                         }
                     }
-                    glyph_pos
-                };
-                UvRect {
-                    offset: vec2(left as f32, min_y as f32) / self.pixels_per_point + self.y_offset_in_points * Vec2::Y,
-                    size: vec2(glyph_width as f32, glyph_height as f32) / self.pixels_per_point,
-                    min: [glyph_pos.0 as u16, glyph_pos.1 as u16],
-                    max: [(glyph_pos.0 + 3 * glyph_width) as u16, (glyph_pos.1 + glyph_height) as u16],
-                    gray: self.gray,
+                    UvRect {
+                        offset: vec2(left as f32, min_y as f32) / self.pixels_per_point + self.y_offset_in_points * Vec2::Y,
+                        size: vec2(glyph_width as f32, glyph_height as f32) / self.pixels_per_point,
+                        min: [glyph_pos.0 as u16, glyph_pos.1 as u16],
+                        max: [(glyph_pos.0 + 3 * glyph_width) as u16, (glyph_pos.1 + glyph_height) as u16],
+                        gray: self.gray,
+                    }
                 }
             }
             _ => UvRect::default(),
@@ -698,6 +733,13 @@ impl Font {
     /// [`FontImpl::covers`]).
     pub(crate) fn font_impl_for(&self, c: char) -> Option<&FontImpl> {
         self.fonts.iter().find(|font| font.covers(c)).map(|font| &**font)
+    }
+
+    /// RustCord: the first font of the family that draws every character of
+    /// `text` (a letter with its combining marks: one font has to shape them
+    /// for the marks to go on the letter).
+    pub(crate) fn font_impl_for_all(&self, text: &str) -> Option<&FontImpl> {
+        self.fonts.iter().find(|font| text.chars().all(|c| font.covers(c))).map(|font| &**font)
     }
 
     /// All supported characters, and in which font they are available in.

@@ -2,6 +2,8 @@
 /dist
 **/*.rs.bk
 *.log
+/result
+/result-*
 
 # Kept on the building PC: the registry's address and its Cloudflare
 # deployment (server/README.md), and wrangler's local state.
@@ -18,11 +20,8 @@ node_modules/
 rustcord.exe.keep
 /apps/rustcord/fonts/discord-icons-src/fontenv/
 
-# gg sans weights RustCord doesn't build in (build.rs lists the ones it does).
-/apps/rustcord/fonts/rrsans/rrsansextrabold*.ttf
-/apps/rustcord/fonts/rrsans/rrsansmediumitalic.ttf
-/apps/rustcord/fonts/rrsans/rrsansmonobold.ttf
-/apps/rustcord/fonts/rrsans/rrsanssemibolditalic.ttf
+# Discord's own font files: they're Discord's, so they never go in the repository.
+/apps/rustcord/fonts/rrsans/
 
 # Left over from downloading a crate to vendor it.
 /crates/vendor/*/.cargo-ok
@@ -33,3 +32,6 @@ rustcord.exe.keep
 .claude/
 .vscode/
 .idea/
+
+# macOS.
+.DS_Store

@@ -1,11 +1,11 @@
 //! Pasting into the message box like Discord: text goes into the box, and
 //! files or a picture on the clipboard (a screenshot, "Copy image") become
-//! uploads. egui itself only ever pastes text, and on Windows, Ctrl+V with no
-//! text on the clipboard is reported as nothing at all, so the key is watched
-//! here too. Elsewhere the vendored egui-winit reports it as an empty paste.
+//! uploads. egui itself only ever pastes text; the vendored egui-winit says
+//! with an empty paste that there may be more (see `paste_events` there), and
+//! what that is, is read here.
 
+use eframe::egui;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a paste brings in.
 pub enum Clip {
@@ -32,6 +32,11 @@ pub fn read() -> Option<Clip> {
     cb.get_text().ok().filter(|t| !t.is_empty()).map(|t| Clip::Text(t.replace("\r\n", "\n")))
 }
 
+/// Read only the plain text flavour, even when the clipboard also has a picture.
+pub fn read_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty()).map(|t| t.replace("\r\n", "\n"))
+}
+
 /// Just the attachments (files / a picture), or None for text or nothing.
 pub fn read_attachments() -> Option<Clip> {
     read().filter(|c| !matches!(c, Clip::Text(_)))
@@ -44,33 +49,19 @@ fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-/// Ctrl+V (or Shift+Insert) went down since the last call. Call once a frame.
-pub fn paste_pressed() -> bool {
-    static WAS_DOWN: AtomicBool = AtomicBool::new(false);
-    let down = paste_keys_down();
-    let was = WAS_DOWN.swap(down, Ordering::Relaxed);
-    down && !was
-}
-
-#[cfg(windows)]
-fn paste_keys_down() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_INSERT, VK_MENU, VK_SHIFT};
-    // SAFETY: GetAsyncKeyState only reads the keyboard state.
-    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
-    (down(VK_CONTROL) && !down(VK_MENU) && down(b'V' as u16)) || (down(VK_SHIFT) && down(VK_INSERT))
-}
-
-#[cfg(not(windows))]
-fn paste_keys_down() -> bool {
-    false
+/// Whether something was pasted this frame that may be files or a picture.
+pub fn pasted(input: &egui::InputState) -> bool {
+    input.events.iter().any(|e| matches!(e, egui::Event::Paste(text) if text.is_empty()))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn pasted_pictures_become_pngs() {
         let rgba = vec![255u8, 0, 0, 255, 0, 255, 0, 128];
-        let png = super::encode_png(2, 1, rgba.clone()).expect("encodes");
+        let png = encode_png(2, 1, rgba.clone()).expect("encodes");
         let back = image::load_from_memory(&png).expect("decodes").to_rgba8();
         assert_eq!((back.width(), back.height()), (2, 1));
         assert_eq!(back.into_raw(), rgba);

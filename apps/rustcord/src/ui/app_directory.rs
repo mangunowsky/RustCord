@@ -5,7 +5,7 @@
 use crate::app::RustCord;
 use crate::style::{bold, icon, Theme};
 use discord::model::Id;
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Frame, Key, Layout, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, FontId, Frame, Key, Layout, Margin, Order, Rect, RichText, Sense, Stroke, Ui};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -40,7 +40,7 @@ impl RustCord {
     pub fn app_directory_ui(&mut self, ctx: &egui::Context) {
         let Some(mut dir) = ctx.data(|d| d.get_temp::<Dir>(state_id())) else { return };
         match self.api_take(AUTHORIZE) {
-            Some(Ok(v)) if v["location"].is_string() || v.is_object() => self.toast("App added to the server.", false),
+            Some(Ok(v)) if v["location"].is_string() || v.is_object() => self.toast_success(crate::i18n::tr("App added to the server.")),
             Some(Err(e)) => {
                 // Captcha or anything else Discord wants a browser for: its own page.
                 self.toast(format!("Couldn't add the app here ({e}); opening Discord's page for it."), true);
@@ -70,10 +70,7 @@ impl RustCord {
         let mut open: Option<Value> = None;
         let mut add = false;
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("app_directory_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-        });
+        crate::style::backdrop(ctx, "app_directory_dim", Order::Foreground, 150);
         let size = vec2((screen.width() - 96.0).clamp(360.0, 860.0), (screen.height() - 96.0).clamp(300.0, 720.0));
         let area = egui::Area::new(state_id()).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             Frame::none()
@@ -86,11 +83,11 @@ impl RustCord {
                     ui.set_height(size.y);
                     ui.horizontal(|ui| {
                         if dir.app.is_some() {
-                            back |= ui.add(egui::Button::new(RichText::new(icon::BACK).font(crate::style::icon_font(16.0)).color(t.interactive_normal)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                            back |= super::button::icon_button(ui, &t, icon::BACK, super::button::Size::Sm, "Back").clicked();
                         }
-                        ui.label(bold("App Directory").size(20.0).color(t.header_primary));
+                        ui.label(bold(crate::i18n::tr("App Directory")).size(20.0).color(t.header_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            close |= ui.add(egui::Button::new(RichText::new(icon::CLOSE).font(crate::style::icon_font(15.0)).color(t.interactive_normal)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                            close |= super::button::icon_button(ui, &t, icon::CLOSE, super::button::Size::Sm, "Close").clicked();
                         });
                     });
                     ui.add_space(14.0);
@@ -100,7 +97,7 @@ impl RustCord {
                     }
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut dir.query)
-                            .hint_text("Search apps")
+                            .hint_text(crate::i18n::tr("Search apps"))
                             .desired_width(f32::INFINITY)
                             .margin(vec2(10.0, 8.0))
                             .font(FontId::proportional(15.0)),
@@ -109,7 +106,7 @@ impl RustCord {
                         dir.typed_at = now;
                     }
                     ui.add_space(14.0);
-                    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    crate::ui::scroll::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         if dir.sent.is_empty() {
                             match self.api_result(COLLECTIONS) {
                                 Some(Ok(v)) => {
@@ -131,10 +128,10 @@ impl RustCord {
                                     }
                                 }
                                 Some(Err(e)) => {
-                                    ui.label(RichText::new(format!("Couldn't load the App Directory: {e}")).color(t.danger));
+                                    ui.label(RichText::new(crate::i18n::trf("Couldn't load the App Directory: {e}", &[("e", &e)])).color(t.danger));
                                 }
                                 None => {
-                                    ui.spinner();
+                                    super::chat_placeholder::tiles(ui, t.text_normal, vec2(ui.available_width(), 64.0), 8.0, 5, 8.0);
                                 }
                             }
                         } else {
@@ -142,7 +139,7 @@ impl RustCord {
                                 Some(Ok(v)) => {
                                     let results: Vec<&Value> = v["results"].as_array().into_iter().flatten().filter(|r| r["type"] == 1).map(|r| &r["data"]).collect();
                                     if results.is_empty() {
-                                        ui.label(RichText::new("No apps found. Try a different search.").color(t.text_muted));
+                                        ui.label(RichText::new(crate::i18n::tr("No apps found. Try a different search.")).color(t.text_muted));
                                     }
                                     for a in results {
                                         if app_row(ui, &t, a) {
@@ -151,10 +148,10 @@ impl RustCord {
                                     }
                                 }
                                 Some(Err(e)) => {
-                                    ui.label(RichText::new(format!("Couldn't search: {e}")).color(t.danger));
+                                    ui.label(RichText::new(crate::i18n::trf("Couldn't search: {e}", &[("e", &e)])).color(t.danger));
                                 }
                                 None => {
-                                    ui.spinner();
+                                    super::chat_placeholder::tiles(ui, t.text_normal, vec2(ui.available_width(), 64.0), 8.0, 5, 8.0);
                                 }
                             }
                         }
@@ -254,24 +251,24 @@ fn app_page(ui: &mut Ui, t: &Theme, app: &Value, can_add: bool, busy: bool) -> b
         ui.vertical(|ui| {
             ui.label(bold(app["name"].as_str().unwrap_or_default()).size(22.0).color(t.header_primary));
             if app["is_verified"].as_bool() == Some(true) {
-                ui.label(RichText::new("Verified app").size(13.0).color(t.text_muted));
+                ui.label(RichText::new(crate::i18n::tr("Verified app")).size(13.0).color(t.text_muted));
             }
             ui.add_space(6.0);
             if can_add {
-                let label = if busy { "Adding…" } else { "Add App" };
-                add = ui
-                    .add_enabled(!busy, egui::Button::new(bold(label).size(14.0).color(Color32::WHITE)).fill(t.accent).rounding(8.0).min_size(vec2(110.0, 36.0)))
-                    .clicked();
+                add = super::button::Button::primary(if busy { "Adding…" } else { "Add App" }).enabled(!busy).show(ui, t).clicked();
             }
         });
     });
     ui.add_space(16.0);
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    crate::ui::scroll::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(app["description"].as_str().unwrap_or_default()).size(14.0).color(t.text_normal)).wrap());
         ui.add_space(14.0);
         for (key, label) in [("terms_of_service_url", "Terms of Service"), ("privacy_policy_url", "Privacy Policy")] {
             if let Some(url) = app[key].as_str() {
-                ui.hyperlink_to(RichText::new(label).color(t.text_link), url);
+                let r = ui.link(RichText::new(crate::i18n::tr(label)).color(t.text_link));
+                if super::leaving::link_clicked(&r, url) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
             }
         }
     });

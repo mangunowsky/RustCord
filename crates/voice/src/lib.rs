@@ -26,6 +26,8 @@
 //!         endpoint: "c-ams05-1a2b3c4d.discord.media:443".into(),
 //!         server_id: 2, // guild_id, or the channel id for DM calls
 //!         channel_id: 3,
+//!         stage: false,
+//!         encrypted_before: false,
 //!     },
 //!     rt,
 //!     |event| println!("{event:?}"),
@@ -37,16 +39,28 @@
 mod activity;
 mod agc;
 mod audio;
+// (macOS shares no device's sound.)
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+mod call_microphone;
 mod ogg_opus;
+mod ogg_writer;
 mod capture;
 mod crypto;
 mod echo;
 mod health;
 mod jitter;
 mod mic;
+mod mic_app;
+mod mic_sound;
 mod mixer;
+mod limiter;
+mod effects;
+pub use effects::{VoiceEffects, set_voice_effects};
+pub use limiter::{set_volume_limit, volume_limit};
 mod presentation;
+mod regions;
 mod screen;
+mod sent_clock;
 mod settings;
 mod stats;
 mod stream;
@@ -68,6 +82,7 @@ mod video_playout;
 mod video_receive;
 mod video_rgba;
 mod video_sps;
+mod voice_message;
 // Exercise the exact vendored HPKE SHAKE adapter (see vendor/hpke-rs/SEREIN-PATCH.md).
 #[cfg(test)]
 #[path = "../vendor/hpke-rs/src/serein_sha3.rs"]
@@ -76,17 +91,21 @@ mod hpke_sha3;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use tokio::sync::{oneshot, watch};
 use transport::{Controls, Credentials, Status};
 use zeroize::Zeroizing;
 
 pub use audio::call_input_level_db;
-pub use ogg_opus::decode_ogg_opus;
+pub use mic_app::AppAudio;
+pub use ogg_opus::{OPUS_RATE, OggOpus};
+pub use regions::{RegionLatency, RegionServers, rank_regions};
+pub use voice_message::{Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource, Status as VoiceMessageStatus};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use settings::{
     AudioDevice, AudioDevices, AudioSettings, MicTest, audio_devices, audio_settings,
-    set_audio_settings, set_push_to_talk, set_video_hardware_acceleration,
+    set_audio_settings, set_fullscreen_fix, set_macos_cameras, set_push_to_talk,
+    set_takes_nv12, set_video_hardware_acceleration, video_hardware_acceleration,
 };
 
 /// The browser user agent voice sockets open with (the app's, set once at
@@ -101,6 +120,13 @@ pub const SPEAKING_THRESHOLD_DB: f32 = audio::SEND_THRESHOLD_DB as f32;
 
 /// One 20 ms mono 48 kHz PCM frame.
 pub(crate) type Frame = [f32; 960];
+
+/// One 20 ms stereo 48 kHz PCM frame for the speakers: each sample's left and right.
+pub(crate) type Stereo = [[f32; 2]; 960];
+/// A mono frame on both sides.
+pub(crate) fn both(frame: &Frame) -> Stereo {
+    frame.map(|sample| [sample; 2])
+}
 
 /// Voice credentials for one call, collected from the main gateway.
 #[derive(Clone)]
@@ -117,6 +143,12 @@ pub struct VoiceConfig {
     pub server_id: u64,
     /// The voice channel ID (also the DAVE group ID).
     pub channel_id: u64,
+    /// The channel is a Stage: Discord may run it without end-to-end encryption, which is
+    /// refused everywhere else.
+    pub stage: bool,
+    /// This call was end-to-end encrypted on an earlier connection: one without is then
+    /// refused, on a Stage too.
+    pub encrypted_before: bool,
 }
 impl fmt::Debug for VoiceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -127,6 +159,7 @@ impl fmt::Debug for VoiceConfig {
             .field("endpoint", &self.endpoint)
             .field("server_id", &self.server_id)
             .field("channel_id", &self.channel_id)
+            .field("stage", &self.stage)
             .finish()
     }
 }
@@ -134,10 +167,10 @@ impl fmt::Debug for VoiceConfig {
 /// Events of one call, delivered from background threads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
-    /// Joined and end-to-end encrypted (DAVE); audio flows. Sent once per connection. When
-    /// you are alone in the channel this comes as soon as the empty group is set up; audio
-    /// starts flowing when somebody joins.
-    Connected,
+    /// Joined; audio flows. Sent once per connection. When you are alone in the channel
+    /// this comes as soon as the empty group is set up; audio starts flowing when somebody
+    /// joins. `encrypted`: end-to-end (DAVE); only a Stage can lack it.
+    Connected { encrypted: bool },
     /// Someone (including you) started or stopped producing audible sound.
     Speaking { user_id: u64, speaking: bool },
     /// A user connected to the voice server (opcode 11), including those already present
@@ -147,11 +180,16 @@ pub enum VoiceEvent {
     UserLeft(u64),
     /// Voice gateway heartbeat round trip in milliseconds.
     Ping(u32),
+    /// Receiver feedback for sent audio. Loss is a fraction in units of 1/256.
+    Quality { jitter_ms: u32, loss: u8 },
     /// Where connecting stands, for the log and the status line: "connecting" (opening the
     /// voice WebSocket), "discovering" (UDP address discovery), "securing" (transport key
     /// received, DAVE group negotiation), "waiting for a peer" (secured, alone in the
     /// channel). Each is sent when that phase begins.
     Progress(&'static str),
+    /// The speakers don't open or don't play (the log says why): the call has no sound yet. It
+    /// goes on, and they are tried again until they do. Sent at most once per connection.
+    NoSound,
     /// The call ended. `None` after `disconnect()`/drop; otherwise why it failed. Always the
     /// last event. Speaking users get `Speaking { speaking: false }` before it.
     Disconnected { reason: Option<String> },
@@ -244,6 +282,11 @@ impl Shared {
             audio.set_ready(ready);
         }
     }
+    /// Queue live application audio (mono 48 kHz) for the outgoing voice; dropped while the
+    /// call isn't capturing.
+    fn push_mic_samples(&self, samples: &[f32]) -> usize {
+        self.lock_audio().as_ref().map_or(0, |audio| audio.push_mic_samples(samples))
+    }
     /// Stop the media loop and close the devices. Idempotent.
     fn stop(&self) {
         drop(self.lock_controls().take());
@@ -287,18 +330,43 @@ impl VoiceHandle {
         self.shared.update(|controls| controls.muted = mute);
     }
 
+    /// Play a soundboard sound into your outgoing voice (RustCord's MicSoundboard plugin):
+    /// `sound` is mono 48 kHz samples ([`OPUS_RATE`]) with its volume applied. It is mixed
+    /// in after echo cancellation, noise suppression and the microphone volume, sent as
+    /// speech whatever the input sensitivity or Push to Talk say (the microphone itself
+    /// only where they let it through), and goes out through the call's normal encrypted
+    /// path. Nothing is sent while you are muted or deafened, and a
+    /// sound cut off by muting is not resumed. False when the call has no audio or too many
+    /// sounds wait.
+    pub fn play_mic_sound(&self, sound: Arc<[f32]>) -> bool {
+        self.shared
+            .lock_audio()
+            .as_ref()
+            .is_some_and(|audio| audio.play_mic_sound(sound))
+    }
+
+    /// Capture another application's live playback (named as [`stream_audio_apps`] lists it)
+    /// and mix it into your outgoing voice (RustCord's MicSoundboard plugin), mixed with the
+    /// microphone and soundboard sounds at `volume` (`0.0..=2.0`, 1.0 unchanged). The sound
+    /// goes out after the send gate like a mic sound, and nothing is sent while you are muted
+    /// or deafened. Linux only; elsewhere, or when the sound server can't be reached, returns
+    /// a short user-facing error. Dropping the returned handle stops the capture.
+    pub fn start_app_audio(&self, app: &str, volume: f32) -> Result<AppAudio, String> {
+        mic_app::start(self.shared.clone(), app, volume)
+    }
+
     /// Stop playback; while deafened nothing is sent either. Undeafening restores the
     /// previous mute state.
     pub fn set_self_deaf(&self, deaf: bool) {
         self.shared.update(|controls| controls.deafened = deaf);
     }
 
-    /// Per-user playback volume, `0.0..=2.0` (1.0 is unchanged). Non-finite values are ignored.
+    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_user_volume(&self, user_id: u64, volume: f32) {
         if user_id == 0 || !volume.is_finite() {
             return;
         }
-        let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+        let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
         self.shared
             .update(|controls| set_volume(&mut controls.user_volumes, user_id, percent));
     }
@@ -332,34 +400,31 @@ impl VoiceHandle {
         let (playback, playback_receive) = mpsc::sync_channel(audio::QUEUE);
         let (controls, control_receive) = watch::channel(Controls::default());
         let (camera_send, camera_receive) = mpsc::channel();
-        let shared = Arc::new_cyclic(|weak: &Weak<Shared>| {
-            let weak = weak.clone();
-            let audio = audio::Audio::start(capture_send, playback_receive, move |error| {
-                if let Some(shared) = weak.upgrade() {
-                    let _ = shared.failure.set(error);
-                    shared.stop();
-                }
-            });
-            let failure = OnceLock::new();
-            let audio = audio.map_err(|error| failure.set(error)).ok();
-            Shared {
-                controls: Mutex::new(audio.is_some().then_some(controls)),
-                audio: Mutex::new(audio),
-                failure,
-                identity: crypto::Identity::generate(),
-                streams,
-                camera: Mutex::new(camera_send),
-                feeds: Arc::default(),
-            }
+        let events = Events::new(move |event| on_event(event));
+        let sound_events = events.clone();
+        let audio = audio::Audio::start(capture_send, playback_receive, move |_| {
+            sound_events.emit(VoiceEvent::NoSound);
+        });
+        let failure = OnceLock::new();
+        let audio = audio.map_err(|error| failure.set(error)).ok();
+        let shared = Arc::new(Shared {
+            controls: Mutex::new(audio.is_some().then_some(controls)),
+            audio: Mutex::new(audio),
+            failure,
+            identity: crypto::Identity::generate(),
+            streams,
+            camera: Mutex::new(camera_send),
+            feeds: Arc::default(),
         });
         let credentials = Credentials {
             user: cfg.user_id,
             server: cfg.server_id,
             channel: cfg.channel_id,
+            stage: cfg.stage,
+            encrypted_before: cfg.encrypted_before,
             session: Zeroizing::new(cfg.session_id),
             token: Zeroizing::new(cfg.token),
         };
-        let events = Events::new(move |event| on_event(event));
         let speaking: Arc<Mutex<Vec<u64>>> = Arc::default();
         let media_shared = shared.clone();
         let media_events = events.clone();
@@ -443,14 +508,15 @@ fn forward(
     connected: &std::cell::Cell<bool>,
 ) {
     match status {
-        // Devices open (and capture may leave) only once DAVE secured the call, as in Serein.
-        Status::Ready | Status::WaitingForPeer => {
+        // Devices open (and capture may leave) only once the call is secured, as in Serein:
+        // by DAVE, or in a Stage without it by the transport encryption.
+        Status::Ready { .. } | Status::WaitingForPeer => {
             shared.set_media_ready(true);
             if status == Status::WaitingForPeer {
                 events.emit(VoiceEvent::Progress("waiting for a peer"));
             }
             if !connected.replace(true) {
-                events.emit(VoiceEvent::Connected);
+                events.emit(VoiceEvent::Connected { encrypted: status != (Status::Ready { encrypted: false }) });
             }
         }
         Status::Connecting | Status::Discovering | Status::Securing => {
@@ -478,6 +544,7 @@ fn forward(
         Status::UserJoined(user) => events.emit(VoiceEvent::UserJoined(user)),
         Status::UserLeft(user) => events.emit(VoiceEvent::UserLeft(user)),
         Status::Ping(ms) => events.emit(VoiceEvent::Ping(ms)),
+        Status::Quality { jitter_ms, loss } => events.emit(VoiceEvent::Quality { jitter_ms, loss }),
         Status::RemoteAudio => {}
     }
 }
@@ -508,17 +575,24 @@ pub struct CameraDevice {
 }
 
 /// Connected cameras (blocking, tens of milliseconds; call it off the UI thread).
-/// Windows only; elsewhere the list is empty.
+/// Windows and Linux, and macOS once [`set_macos_cameras`] turns them on; elsewhere the
+/// list is empty.
 pub fn cameras() -> Vec<CameraDevice> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
+        if !settings::cameras_enabled() {
+            return Vec::new();
+        }
         screen::camera::devices()
-            .unwrap_or_default()
+            .unwrap_or_else(|error| {
+                log::warn!("voice camera: couldn't list the cameras: {error}");
+                Vec::new()
+            })
             .into_iter()
             .map(|device| CameraDevice { id: screen::SourceId::Camera(device.id).encode(), name: device.name })
             .collect()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     Vec::new()
 }
 
@@ -528,8 +602,23 @@ pub fn cameras() -> Vec<CameraDevice> {
 pub struct CameraFeeds {
     sinks: Mutex<std::collections::HashMap<u64, video_receive::VideoSink>>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Cameras hidden on this screen ("Disable Video"): not decoded at all.
+    hidden: Mutex<std::collections::HashSet<u64>>,
 }
 impl CameraFeeds {
+    /// Whose cameras are hidden on this screen: their pictures are no longer
+    /// decrypted or decoded, and the server is asked to stop sending them
+    /// (op 15 at quality 0, as Discord web does). Shown again, a fresh
+    /// keyframe is asked for.
+    pub fn set_hidden(&self, users: impl IntoIterator<Item = u64>) {
+        *self.hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = users.into_iter().collect();
+    }
+    pub(crate) fn is_hidden(&self, user: u64) -> bool {
+        self.hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&user)
+    }
+    pub(crate) fn hidden_users(&self) -> Vec<u64> {
+        self.hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied().collect()
+    }
     /// Called (from any thread) whenever a new picture is ready. Set it right after
     /// connecting: cameras that appeared earlier don't use it.
     pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
@@ -575,6 +664,8 @@ pub struct Camera {
     _worker: screen::Worker,
     preview: video_receive::VideoSink,
     preview_wanted: Arc<AtomicBool>,
+    /// Why capture ended by itself.
+    failure: Arc<OnceLock<&'static str>>,
     /// The call's side, until a call takes it.
     video: Mutex<Option<screen::Video>>,
 }
@@ -583,8 +674,11 @@ impl Camera {
     /// Blocking (opening a camera takes up to a second): call it off the UI thread.
     /// `wake` is called (from any thread) when a new preview picture is ready.
     pub fn open(device: &str, wake: impl Fn() + Send + Sync + 'static) -> Result<Camera, String> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
+            if !settings::cameras_enabled() {
+                return Err("Cameras on macOS are experimental and turned off".into());
+            }
             let source = screen::SourceId::parse(device).ok_or("Unknown camera")?;
             let screen::SourceId::Camera(id) = source else { return Err("Unknown camera".into()) };
             let size = screen::camera::size(id, (1280, 720))?;
@@ -593,13 +687,13 @@ impl Camera {
             settings.cursor = false;
             let preview = video_receive::Output::new(wake);
             let preview_wanted = Arc::new(AtomicBool::new(true));
-            let (worker, video) = screen::Worker::start(settings, preview.clone(), preview_wanted.clone())?;
-            Ok(Camera { _worker: worker, preview, preview_wanted, video: Mutex::new(Some(video)) })
+            let (worker, video) = screen::Worker::start(settings, None, preview.clone(), preview_wanted.clone(), Arc::default())?;
+            Ok(Camera { _worker: worker, preview, preview_wanted, failure: video.failure.clone(), video: Mutex::new(Some(video)) })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = (device, wake);
-            Err("Cameras are available on Windows only".into())
+            Err("Cameras are available on Windows, Linux and macOS only".into())
         }
     }
     /// The latest picture (cheap: a shared picture), at most 15 new ones per second and
@@ -607,6 +701,11 @@ impl Camera {
     pub fn preview(&self) -> Option<VideoFrame> {
         self.preview_wanted.store(true, Ordering::Release);
         self.preview.latest()
+    }
+    /// Why the camera stopped by itself (unplugged, or it never started); `None` while it
+    /// runs. `wake` is called when this changes.
+    pub fn failure(&self) -> Option<&'static str> {
+        self.failure.get().copied()
     }
     /// What is being sent: size, pictures per second, bitrate, encoder.
     pub fn stats(&self) -> StreamStats {
@@ -668,14 +767,62 @@ impl fmt::Debug for StreamConfig {
 /// A monitor or window that can be shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenSource {
-    /// Opaque: `display:<handle>` or `window:<handle>`.
+    /// Opaque: `display:<handle>`, `window:<handle>`, or on Linux `portal` and `x11-desktop`.
     pub id: String,
     pub name: String,
     pub is_window: bool,
+    /// The desktop itself asks which screen or window to share (Linux's screen-sharing
+    /// portal), so the picker can't show it: see [`ScreenSource::pick`].
+    pub system_picker: bool,
+    /// The window is a game's (the application knows; [`screen_sources`] says no). Games
+    /// close their window and open another on the way in and out of fullscreen: the share
+    /// goes on in that one (Windows; see [`StreamHandle::followed`]). For anything else a new
+    /// window may be another document, and the share ends.
+    pub game: bool,
+    /// What the desktop's picker approved, for as long as a clone of this source lives.
+    picked: Option<screen::Pick>,
 }
 
-/// Monitors first, then windows (blocking, a few ms; call it off the UI thread).
-/// Windows only; elsewhere this returns an error.
+impl ScreenSource {
+    /// A capture card or camera ([`share_devices`]) rather than a screen or window.
+    pub fn is_device(&self) -> bool {
+        self.id.starts_with("camera:")
+    }
+
+    /// The desktop has to be asked first ([`ScreenSource::pick`]) before this can be shared.
+    pub fn needs_pick(&self) -> bool {
+        self.system_picker && self.picked.is_none()
+    }
+
+    /// For a `system_picker` source, ask the desktop now which screen or window to share,
+    /// and return that choice: Go Live captures it without asking again, reconnections
+    /// included, and the desktop's share stays approved until the last clone of the returned
+    /// source is dropped. Any other source comes back as it is. `Ok(None)` when the person
+    /// cancelled, or `cancel` was set (which closes the desktop's dialog). Blocking until the
+    /// person chooses, at most 3 minutes: call it off the UI thread.
+    pub fn pick(&self, cancel: Arc<AtomicBool>) -> Result<Option<ScreenSource>, String> {
+        if !self.needs_pick() {
+            return Ok(Some(self.clone()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pick = screen::Pick::open(true, cancel)?;
+            Ok(pick.map(|pick| ScreenSource {
+                picked: Some(pick),
+                ..self.clone()
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cancel;
+            Err("The desktop's screen picker is available on Linux only".into())
+        }
+    }
+}
+
+/// Monitors first, then windows (blocking, a few ms; call it off the UI thread). On Linux,
+/// the desktop's own picker (and on a native X11 session also its monitors). Windows and
+/// Linux only; elsewhere this returns an error.
 pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
     let sources = screen::sources().map_err(String::from)?;
     Ok(sources
@@ -684,8 +831,53 @@ pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
             id: source.id.encode(),
             name: source.name,
             is_window: matches!(source.id, screen::SourceId::Window(_)),
+            system_picker: source.id == screen::SourceId::Portal,
+            game: false,
+            picked: None,
         })
         .collect())
+}
+
+/// The capture cards and cameras that can be shared like a screen (Discord's Devices), by
+/// name: nothing is opened, so no camera's light comes on. The sound input of the same device
+/// goes along, unless it is the microphone of the call. Blocking, tens of milliseconds: call
+/// it off the UI thread. Empty where screens can't be shared either (macOS).
+pub fn share_devices() -> Vec<ScreenSource> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    cameras()
+        .into_iter()
+        .map(|device| ScreenSource {
+            id: device.id,
+            name: device.name,
+            is_window: false,
+            system_picker: false,
+            game: false,
+            picked: None,
+        })
+        .collect()
+}
+
+/// The other applications playing sound now, by name, for choosing which of them a share's
+/// sound includes. RustCord's own sound (the call) is never listed, nor shared. Blocking, a
+/// few ms (up to 3 s when the sound server doesn't answer): call it off the UI thread. Linux
+/// only; elsewhere empty: there a shared window brings its own application's sound, and a
+/// screen every application's but RustCord's.
+pub fn stream_audio_apps() -> Vec<String> {
+    screen::audio_apps()
+}
+
+/// Share only these applications' sound, by the names [`stream_audio_apps`] gives (`None`:
+/// every application but RustCord, also those that start playing later). A running share
+/// follows at once, and later ones use it until it is changed. Linux only.
+pub fn set_stream_audio_apps(apps: Option<Vec<String>>) {
+    screen::set_audio_apps(apps);
+}
+
+/// The applications chosen with [`set_stream_audio_apps`] (`None`: all of them).
+pub fn stream_audio_choice() -> Option<Vec<String>> {
+    screen::chosen_audio_apps()
 }
 
 /// A small still of a source for the picker, at most `max_width` wide (blocking: it starts
@@ -698,7 +890,8 @@ pub fn screen_thumbnail(source: &ScreenSource, max_width: u32) -> Option<VideoFr
     Some(VideoFrame {
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
-        rgba: Arc::new(rgba),
+        layout: PixelLayout::Rgba,
+        bytes: Arc::new(rgba),
         seq: SEQ.fetch_add(1, Ordering::Relaxed) + 1,
     })
 }
@@ -708,7 +901,7 @@ pub fn screen_thumbnail(source: &ScreenSource, max_width: u32) -> Option<VideoFr
 pub struct StreamQuality {
     /// 720, 1080, 1440, or 0 for the source resolution (at most 3840x2160). Never upscaled.
     pub max_height: u32,
-    /// 15, 30 or 60 (other values round to the nearest of these).
+    /// 5, 15, 30 or 60 (other values round to the nearest of these).
     pub fps: u32,
 }
 impl Default for StreamQuality {
@@ -720,13 +913,24 @@ impl Default for StreamQuality {
     }
 }
 
-/// One decoded or captured RGBA8 frame (unpremultiplied, row-major, `width * height * 4`
-/// bytes). Cloning is cheap; the pixels are shared.
+/// What the bytes of a [`VideoFrame`] are, row by row and without gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelLayout {
+    /// Each pixel's red, green, blue and opacity (always 255).
+    Rgba,
+    /// As decoders have it: the brightness of each pixel, then the blueness and redness of
+    /// each two by two pixels, in limited-range BT.601. Both sides are even. Only for an
+    /// application that asked for it with [`set_takes_nv12`].
+    Nv12,
+}
+
+/// One decoded or captured frame. Cloning is cheap; the pixels are shared.
 #[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
+    pub layout: PixelLayout,
+    pub bytes: Arc<Vec<u8>>,
     /// Increases with every new frame.
     pub seq: u64,
 }
@@ -754,21 +958,32 @@ pub struct StreamStats {
     pub fps: f32,
     /// Receive / send video bitrate, kbit/s, ~1 s average.
     pub bitrate_kbps: u32,
-    /// "Media Foundation (hardware)", "Media Foundation", "OpenH264" — whatever is decoding/encoding.
+    /// "Media Foundation (hardware)", "Media Foundation", "NVENC (hardware)", "VA-API
+    /// (hardware)", "OpenH264" — whatever is decoding/encoding.
     pub engine: &'static str,
     /// Frames dropped / keyframes requested since start (diagnostics).
     pub dropped: u64,
+    /// Pictures decoded too late for presentation (watching only).
+    pub late: u64,
     pub keyframe_requests: u64,
 }
 
 /// Events of one Go Live connection, delivered from background threads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
-    /// Joined the stream server and encrypted; media flows (for a stream nobody watches yet:
-    /// ready, video starts when the first viewer joins).
+    /// Joined the stream server (once media can start or the stream is waiting for someone
+    /// else to join). Setup timeouts stop here.
     Connected,
+    /// Nobody else is in the stream yet, so DAVE has no key to encrypt media with: RustCord
+    /// sends no frames until someone joins or watches (the preview and capture keep running).
+    WaitingForPeer,
+    /// Media flows: a sender's first keyframe went out, or a viewer subscribed.
+    Ready,
     /// Stream gateway heartbeat round trip (ms).
     Ping(u32),
+    /// How [`StreamHandle::change`] went: `None` once the new source or quality is shared,
+    /// else a short user-facing reason (the stream carries on as it was).
+    Changed { error: Option<String> },
     /// Ended. `None` after stop()/drop; otherwise a short user-facing reason. Always last.
     Disconnected { reason: Option<String> },
 }
@@ -810,10 +1025,17 @@ fn forward_stream(
     connected: &AtomicBool,
 ) {
     match status {
-        stream::StreamStatus::Ready | stream::StreamStatus::WaitingForPeer => {
+        stream::StreamStatus::Ready => {
             if !connected.swap(true, Ordering::AcqRel) {
                 events.emit(StreamEvent::Connected);
             }
+            events.emit(StreamEvent::Ready);
+        }
+        stream::StreamStatus::WaitingForPeer => {
+            if !connected.swap(true, Ordering::AcqRel) {
+                events.emit(StreamEvent::Connected);
+            }
+            events.emit(StreamEvent::WaitingForPeer);
         }
         stream::StreamStatus::Ping(ms) => events.emit(StreamEvent::Ping(ms)),
         stream::StreamStatus::Connecting
@@ -832,6 +1054,11 @@ struct StreamInner {
     worker: Mutex<Option<screen::Worker>>,
     preview: video_receive::VideoSink,
     preview_wanted: Arc<AtomicBool>,
+    /// What the running connection announces, once the capture has switched to it.
+    changes: tokio::sync::mpsc::Sender<screen::Settings>,
+    /// The window the share followed its game to (0: none).
+    followed: Arc<AtomicU64>,
+    events: Arc<Events<StreamEvent>>,
 }
 impl StreamInner {
     fn stop_worker(&self) {
@@ -842,6 +1069,38 @@ impl StreamInner {
                 .take(),
         );
     }
+    /// Blocking: finding the source enumerates windows, and the capture thread takes a moment
+    /// to switch. A source the desktop picks (Linux's portal) must have been picked
+    /// ([`ScreenSource::pick`]) first.
+    fn change(
+        &self,
+        source: &ScreenSource,
+        quality: StreamQuality,
+        with_audio: bool,
+    ) -> Result<(), &'static str> {
+        let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
+        if source.needs_pick() {
+            return Err("Choose what to share again");
+        }
+        let mut settings =
+            screen::Settings::new(id, screen::share_size(id, quality)?, quality, with_audio)?;
+        settings.follow = source.game;
+        settings.share = true;
+        let outcome = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .ok_or("Screen sharing is not running")?
+            .change(settings, source.picked.clone());
+        outcome
+            .recv()
+            .map_err(|_| "Screen sharing is not running")??;
+        // (On this thread of its own, outside the runtime.) A closed queue means the
+        // connection ended, which its own event reports.
+        let _ = self.changes.blocking_send(settings);
+        Ok(())
+    }
 }
 impl StreamHandle {
     /// Stop sharing. Idempotent; also on drop. `Disconnected { reason: None }` follows unless
@@ -850,6 +1109,33 @@ impl StreamHandle {
         self.inner.stopper.stop();
         self.inner.stop_worker();
     }
+    /// Share another screen or window, or change the quality or the system audio, without
+    /// ending the stream: the same connection carries on, and Discord is not asked for a new
+    /// stream. Returns at once (finding a window and switching the capture happen on a thread
+    /// of their own); the outcome arrives as `StreamEvent::Changed`.
+    pub fn change(&self, source: ScreenSource, quality: StreamQuality, with_audio: bool) {
+        let inner = self.inner.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rustcord-share-change".into())
+            .spawn(move || {
+                let error = inner.change(&source, quality, with_audio).err();
+                inner.events.emit(StreamEvent::Changed {
+                    error: error.map(String::from),
+                });
+            });
+        if spawned.is_err() {
+            self.inner.events.emit(StreamEvent::Changed {
+                error: Some("Could not start screen capture worker".into()),
+            });
+        }
+    }
+    /// The id of the window that is shared now, once the share has followed a game
+    /// ([`ScreenSource::game`]) to a new one: what a reconnection or a change of quality has
+    /// to start from.
+    pub fn followed(&self) -> Option<String> {
+        let id = self.inner.followed.load(Ordering::Acquire);
+        (id != 0).then(|| screen::SourceId::Window(id).encode())
+    }
     /// The latest captured frame, downscaled to at most 1280 wide (cheap: a shared picture).
     /// Previews are rendered only while this is being read, at most 15 per second.
     pub fn preview(&self) -> Option<VideoFrame> {
@@ -857,8 +1143,9 @@ impl StreamHandle {
         self.inner.preview.latest()
     }
     /// What is being sent: the encoded size, frames encoded and sent per second, the send
-    /// bitrate, the encoder ("Media Foundation (hardware)" or "OpenH264"), frames dropped
-    /// before sending and keyframes viewers requested. Zeros until capture starts.
+    /// bitrate, the encoder ("Media Foundation (hardware)", "NVENC (hardware)", "VA-API
+    /// (hardware)" or "OpenH264"), frames dropped before sending and keyframes viewers
+    /// requested. Zeros until capture starts.
     pub fn stats(&self) -> StreamStats {
         self.inner.preview.stats.snapshot()
     }
@@ -876,10 +1163,38 @@ pub struct WatchHandle {
 struct WatchInner {
     stopper: Stopper,
     output: video_receive::VideoSink,
-    /// Stream audio playback percentage, 0..=200.
+    /// Stream audio playback percentage, 0..=500.
     volume: Arc<AtomicU16>,
 }
 impl WatchHandle {
+    /// A stream nobody sends, to try the application offline: `fps` pictures a second
+    /// of stripes that wander sideways.
+    pub fn pretend(width: usize, height: usize, fps: u32, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (stopper, _) = Stopper::new();
+        let output = video_receive::Output::new(wake);
+        let inner = Arc::new(WatchInner { stopper, output: output.clone(), volume: Arc::new(AtomicU16::new(100)) });
+        let watched = Arc::downgrade(&inner);
+        // Two pictures side by side: each frame starts a little further to the right.
+        let stride = width * 2;
+        let y: Vec<u8> = (0..height).flat_map(|_| (0..stride).map(|x| (x % 200) as u8 + 20)).collect();
+        let uv: Vec<u8> = (0..height.div_ceil(2)).flat_map(|_| (0..width).flat_map(|x| [(x / 20 % 2 * 80) as u8 + 90, 90])).collect();
+        std::thread::spawn(move || {
+            let mut presenter = video_receive::Presenter::new(output);
+            let mut next = std::time::Instant::now();
+            for shift in (0..width).step_by(4).cycle() {
+                if watched.upgrade().is_none_or(|w| w.stopper.stopping()) {
+                    return;
+                }
+                let chroma = video_rgba::Chroma::Interleaved { uv: &uv[shift..], stride };
+                let planes = video_rgba::Planes { width, height, y: &y[shift..], y_stride: stride, chroma };
+                let _ = presenter.show(&planes, 0, settings::takes_nv12());
+                next += std::time::Duration::from_secs(1) / fps.max(1);
+                std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+            }
+        });
+        Self { inner }
+    }
+
     /// The newest decoded frame (a cheap shared picture), at most 2560 wide: 1440p is
     /// delivered 1:1, wider streams (4K, ultrawide) are downscaled.
     pub fn latest_frame(&self) -> Option<VideoFrame> {
@@ -891,10 +1206,10 @@ impl WatchHandle {
     pub fn stats(&self) -> StreamStats {
         self.inner.output.stats.snapshot()
     }
-    /// Stream audio volume, `0.0..=2.0` (1.0 is unchanged). Non-finite values are ignored.
+    /// Stream audio volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_volume(&self, volume: f32) {
         if volume.is_finite() {
-            let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+            let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
             self.inner.volume.store(percent, Ordering::Relaxed);
         }
     }
@@ -912,13 +1227,18 @@ impl Drop for WatchHandle {
 }
 
 impl VoiceHandle {
-    /// Go Live: capture `source`, encode H.264 (Media Foundation hardware encoder, OpenH264
-    /// fallback) and send it on a second voice connection that shares this call's DAVE
-    /// identity. `with_audio` also sends what this computer plays, except RustCord itself
-    /// (process loopback: Windows build 20348+ leaves out RustCord's process tree, Windows 10
-    /// from version 2004 captures every other application and mixes them; on older Windows
-    /// the share continues without audio). `wake` is called (from any thread) when a new preview frame
-    /// is ready. Returns at once; failures arrive as `StreamEvent::Disconnected`.
+    /// Go Live: capture `source`, encode H.264 (Media Foundation hardware encoder on Windows,
+    /// NVENC or VA-API through GStreamer on Linux, OpenH264 as the fallback) and send it on a
+    /// second voice connection that shares this call's DAVE identity. `with_audio` also sends
+    /// the shared window's own sound, or with a screen what this computer plays, except
+    /// RustCord itself (process loopback: Windows build
+    /// 20348+ leaves out RustCord's process tree, Windows 10 from version 2004 captures every
+    /// other application and mixes them; on older Windows the share continues without audio;
+    /// Linux captures every other application through PulseAudio or PipeWire and mixes them).
+    /// A Linux portal source captures what [`ScreenSource::pick`] approved, or opens the
+    /// desktop's picker first if it wasn't picked. `wake` is called (from any thread) when a
+    /// new preview frame is ready. Returns at once; failures, a cancelled picker included,
+    /// arrive as `StreamEvent::Disconnected`.
     #[allow(clippy::too_many_arguments)] // The documented public API.
     pub fn start_stream(
         &self,
@@ -934,11 +1254,16 @@ impl VoiceHandle {
         let (stopper, mut stop) = Stopper::new();
         let preview = video_receive::Output::new(wake);
         let preview_wanted = Arc::new(AtomicBool::new(true));
+        let followed = Arc::new(AtomicU64::new(0));
+        let (changes, changed) = tokio::sync::mpsc::channel(1);
         let inner = Arc::new(StreamInner {
             stopper,
             worker: Mutex::new(None),
             preview: preview.clone(),
             preview_wanted: preview_wanted.clone(),
+            changes,
+            followed: followed.clone(),
+            events: events.clone(),
         });
         let supervisor = inner.clone();
         let identity = self.shared.identity.clone();
@@ -948,9 +1273,11 @@ impl VoiceHandle {
                 let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
                 // Source lookup and capture start enumerate windows: keep them off the runtime.
                 let (worker, video) = tokio::task::spawn_blocking(move || {
-                    let size = screen::source_size(id)?;
-                    let settings = screen::Settings::new(id, size, quality, with_audio)?;
-                    screen::Worker::start(settings, preview, preview_wanted)
+                    let size = screen::share_size(id, quality)?;
+                    let mut settings = screen::Settings::new(id, size, quality, with_audio)?;
+                    settings.follow = source.game;
+                    settings.share = true;
+                    screen::Worker::start(settings, source.picked, preview, preview_wanted, followed)
                 })
                 .await
                 .map_err(|_| "Screen capture worker could not start")??;
@@ -982,6 +1309,7 @@ impl VoiceHandle {
                         move |status| forward_stream(status, &emitter, &connected),
                         url,
                         false,
+                        Some(changed),
                     )
                     .await
                 })
@@ -1067,6 +1395,7 @@ impl VoiceHandle {
                         move |status| forward_stream(status, &emitter, &connected),
                         url,
                         false,
+                        None,
                     )
                     .await
                 })
@@ -1103,6 +1432,8 @@ mod tests {
             endpoint: endpoint.into(),
             server_id: 30,
             channel_id: 3,
+            stage: false,
+            encrypted_before: false,
         }
     }
     fn stream_config(endpoint: &str) -> StreamConfig {
@@ -1282,15 +1613,15 @@ mod tests {
             set_volume(&mut volumes, user, 10);
         }
         assert_eq!(volumes.iter().filter(|(id, _)| *id != 0).count(), 64);
-        // The handle converts 0.0..=2.0 to percentages, clamping out-of-range values.
+        // The handle converts 0.0..=5.0 to percentages, clamping out-of-range values.
         let (handle, receiver) = idle_handle();
-        handle.set_user_volume(9, 3.5);
+        handle.set_user_volume(9, 6.5);
         handle.set_user_volume(10, -1.0);
         handle.set_user_volume(11, 0.256);
         handle.set_user_volume(12, f32::NAN);
         handle.set_self_mute(true);
         let controls = *receiver.borrow();
-        assert!(controls.user_volumes.contains(&(9, 200)));
+        assert!(controls.user_volumes.contains(&(9, 500)));
         assert!(controls.user_volumes.contains(&(10, 0)));
         assert!(controls.user_volumes.contains(&(11, 26)));
         assert!(!controls.user_volumes.iter().any(|(id, _)| *id == 12));
@@ -1322,6 +1653,28 @@ mod tests {
     }
 
     #[test]
+    fn stream_waiting_state_and_media_start_are_reported_separately() {
+        let (callback, events) = collector::<StreamEvent>();
+        let emitter = Events::new(move |event| callback(event));
+        let connected = AtomicBool::new(false);
+        forward_stream(
+            stream::StreamStatus::WaitingForPeer,
+            &emitter,
+            &connected,
+        );
+        forward_stream(stream::StreamStatus::Securing, &emitter, &connected);
+        forward_stream(stream::StreamStatus::Ready, &emitter, &connected);
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [
+                StreamEvent::Connected,
+                StreamEvent::WaitingForPeer,
+                StreamEvent::Ready,
+            ]
+        );
+    }
+
+    #[test]
     fn events_after_the_final_batch_are_dropped() {
         let (callback, events) = collector::<u32>();
         let emitter = Events::new(move |event| callback(event));
@@ -1340,6 +1693,9 @@ mod tests {
             id: "display:1".into(),
             name: "Display".into(),
             is_window: false,
+            system_picker: false,
+            game: false,
+            picked: None,
         };
         for (endpoint, source) in [
             ("127.0.0.1:9", source.clone()),
@@ -1397,7 +1753,7 @@ mod tests {
         drop(watch);
         assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
         // The watch's audio input left the call's mix with it.
-        assert!(handle.shared.streams.mix(None, true, false).is_none());
+        assert!(handle.shared.streams.mix(None, true, false, false).is_none());
     }
 
     #[test]
@@ -1464,11 +1820,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_desktops_own_picker_is_asked() {
+        let display = ScreenSource {
+            id: "display:1".into(),
+            name: "Display".into(),
+            is_window: false,
+            system_picker: false,
+            game: false,
+            picked: None,
+        };
+        let cancelled = || Arc::new(AtomicBool::new(true));
+        assert_eq!(display.pick(cancelled()), Ok(Some(display.clone())));
+        #[cfg(target_os = "linux")]
+        {
+            let portal = ScreenSource {
+                id: "portal".into(),
+                name: "Screen or window".into(),
+                system_picker: true,
+                ..display
+            };
+            // Cancelled before the desktop was asked: nothing opens, nothing is picked.
+            assert_eq!(portal.pick(cancelled()), Ok(None));
+        }
+    }
+
+    #[test]
     fn unknown_sources_have_no_thumbnail() {
         let source = ScreenSource {
             id: "window:1".into(),
             name: "gone".into(),
             is_window: true,
+            system_picker: false,
+            game: false,
+            picked: None,
         };
         assert!(screen_thumbnail(&source, 160).is_none());
         let garbage = ScreenSource {

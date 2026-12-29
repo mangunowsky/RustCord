@@ -23,8 +23,13 @@ pub struct AudioSettings {
     pub output_device: Option<String>,
     /// Microphone gain, `0.0..=1.0` (Discord's Microphone Volume).
     pub input_volume: f32,
+    /// Manual gain in dB, counted by the meter and send gate.
+    pub microphone_boost: f32,
     /// Playback gain, `0.0..=2.0` (Discord's Speaker Volume).
     pub output_volume: f32,
+    /// Category gains, before the master speaker volume.
+    pub voices: f32,
+    pub streams: f32,
     /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
     /// the microphone as it is.
     pub voice_isolation: bool,
@@ -39,6 +44,14 @@ pub struct AudioSettings {
     /// Input sensitivity: the microphone level (dBFS, `-80.0..=0.0`) above which you are sent
     /// and shown as speaking. Quieter sound, such as headphone bleed, is dropped.
     pub input_sensitivity_db: f32,
+    /// Discord's "Automatically determine input sensitivity": while Voice Isolation runs,
+    /// RNNoise's own speech detection decides when you are sent, not
+    /// `input_sensitivity_db`. Without Voice Isolation it does nothing (so it never runs
+    /// RNNoise by itself).
+    pub automatic_sensitivity: bool,
+    /// Discord's "Stream Attenuation": how much (`0.0..=1.0`) watched Go Live audio is
+    /// lowered while someone else in the call talks; `0.0` leaves it alone.
+    pub stream_attenuation: f32,
 }
 impl Default for AudioSettings {
     fn default() -> Self {
@@ -46,27 +59,37 @@ impl Default for AudioSettings {
             input_device: None,
             output_device: None,
             input_volume: 1.0,
+            microphone_boost: 0.0,
             output_volume: 1.0,
+            voices: 1.0,
+            streams: 1.0,
             voice_isolation: false,
             echo_cancellation: false,
             automatic_gain_control: false,
             listen_to_mic: false,
             input_sensitivity_db: f32::from(crate::audio::SEND_THRESHOLD_DB),
+            automatic_sensitivity: false,
+            stream_attenuation: 0.0,
         }
     }
 }
 
 static SENSITIVITY: std::sync::atomic::AtomicI16 =
     std::sync::atomic::AtomicI16::new(crate::audio::SEND_THRESHOLD_DB);
+static AUTO_SENSITIVITY: AtomicBool = AtomicBool::new(false);
 static LISTEN: AtomicBool = AtomicBool::new(false);
 static DEVICES: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 /// Bumped when a chosen device changes, so the worker only reopens on real changes.
 static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
+static BOOST_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static INPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static VOICES: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static STREAMS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
 static GAIN_CONTROL: AtomicBool = AtomicBool::new(false);
+static STREAM_ATTENUATION: AtomicU32 = AtomicU32::new(0);
 
 fn devices() -> std::sync::MutexGuard<'static, (Option<String>, Option<String>)> {
     DEVICES
@@ -84,7 +107,11 @@ pub fn set_audio_settings(settings: &AudioSettings) {
             1.0
         }
     };
+    let db = if settings.microphone_boost.is_finite() { settings.microphone_boost.clamp(0.0, 24.0) } else { 0.0 };
+    BOOST_GAIN.store(10.0f32.powf(db / 20.0).to_bits(), Ordering::Release);
     INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release);
+    VOICES.store(gain(settings.voices, 1.0).to_bits(), Ordering::Release);
+    STREAMS.store(gain(settings.streams, 1.0).to_bits(), Ordering::Release);
     OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
@@ -96,6 +123,13 @@ pub fn set_audio_settings(settings: &AudioSettings) {
         crate::audio::SEND_THRESHOLD_DB
     };
     SENSITIVITY.store(sensitivity, Ordering::Release);
+    AUTO_SENSITIVITY.store(settings.automatic_sensitivity, Ordering::Release);
+    let attenuation = if settings.stream_attenuation.is_finite() {
+        settings.stream_attenuation.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    STREAM_ATTENUATION.store(attenuation.to_bits(), Ordering::Release);
     let mut chosen = devices();
     let wanted = (settings.input_device.clone(), settings.output_device.clone());
     if *chosen != wanted {
@@ -111,13 +145,29 @@ pub fn audio_settings() -> AudioSettings {
         input_device,
         output_device,
         input_volume: input_gain(),
+        microphone_boost: 20.0 * f32::from_bits(BOOST_GAIN.load(Ordering::Acquire)).log10(),
         output_volume: output_gain(),
+        voices: voices(),
+        streams: streams(),
         voice_isolation: ISOLATION.load(Ordering::Acquire),
         echo_cancellation: ECHO_CANCELLATION.load(Ordering::Acquire),
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
         listen_to_mic: listen_to_mic(),
         input_sensitivity_db: f32::from(send_threshold_db()),
+        automatic_sensitivity: AUTO_SENSITIVITY.load(Ordering::Acquire),
+        stream_attenuation: stream_attenuation(),
     }
+}
+
+/// How much watched streams are lowered while others talk (`0.0..=1.0`).
+pub(crate) fn stream_attenuation() -> f32 {
+    f32::from_bits(STREAM_ATTENUATION.load(Ordering::Acquire))
+}
+
+/// Automatic input sensitivity in effect: chosen, and Voice Isolation's RNNoise running
+/// to detect speech.
+pub(crate) fn automatic_sensitivity() -> bool {
+    AUTO_SENSITIVITY.load(Ordering::Acquire) && ISOLATION.load(Ordering::Acquire)
 }
 
 /// "Video Hardware Acceleration" (on unless turned off).
@@ -131,8 +181,54 @@ pub fn set_video_hardware_acceleration(on: bool) {
     VIDEO_HARDWARE.store(on, Ordering::Release);
 }
 
-pub(crate) fn video_hardware_acceleration() -> bool {
+/// Whether "Video Hardware Acceleration" is on.
+pub fn video_hardware_acceleration() -> bool {
     VIDEO_HARDWARE.load(Ordering::Acquire)
+}
+
+/// Whether the application takes [`crate::PixelLayout::Nv12`].
+static NV12: AtomicBool = AtomicBool::new(false);
+
+/// Whether the application shows [`crate::PixelLayout::Nv12`] pictures. Decoded ones are then
+/// handed over as they are: turning them into RGBA is most of the work of a watched stream
+/// that is decoded on the GPU, and takes nearly three times the memory. Off unless asked for.
+pub fn set_takes_nv12(takes: bool) {
+    NV12.store(takes, Ordering::Release);
+}
+
+pub(crate) fn takes_nv12() -> bool {
+    NV12.load(Ordering::Acquire)
+}
+
+/// "Fix Frozen Fullscreen Games" (on unless turned off).
+static FULLSCREEN_FIX: AtomicBool = AtomicBool::new(true);
+
+/// "Fix Frozen Fullscreen Games" (Windows): while a share's picture is frozen because the
+/// game in it took exclusive fullscreen, which Windows can't capture on some PCs, the game's
+/// window is made one pixel taller so Windows captures it again. It gets its size back when
+/// the share ends or this is turned off. Off, such a game's stream stays frozen.
+pub fn set_fullscreen_fix(on: bool) {
+    FULLSCREEN_FIX.store(on, Ordering::Release);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn fullscreen_fix() -> bool {
+    FULLSCREEN_FIX.load(Ordering::Acquire)
+}
+
+/// Cameras on macOS, which are experimental (off unless turned on).
+static MACOS_CAMERAS: AtomicBool = AtomicBool::new(false);
+
+/// macOS: cameras are experimental there and stay hidden (no list, nothing opens) until
+/// this turns them on. No effect on other systems, where cameras are always available.
+pub fn set_macos_cameras(on: bool) {
+    MACOS_CAMERAS.store(on, Ordering::Release);
+}
+
+/// Whether cameras may be listed and opened on this system.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn cameras_enabled() -> bool {
+    !cfg!(target_os = "macos") || MACOS_CAMERAS.load(Ordering::Acquire)
 }
 
 /// Push to Talk: 0 = off (voice activity), 1 = on and the key is up, 2 = held.
@@ -160,6 +256,11 @@ pub(crate) fn call_threshold_db() -> i16 {
     }
 }
 
+/// Push to Talk is the input mode (key held or not).
+pub(crate) fn push_to_talk_on() -> bool {
+    PUSH_TO_TALK.load(Ordering::Acquire) != 0
+}
+
 /// The send gate's and the speaking indicator's threshold, in dBFS.
 pub(crate) fn send_threshold_db() -> i16 {
     SENSITIVITY.load(Ordering::Acquire)
@@ -171,6 +272,12 @@ pub(crate) fn listen_to_mic() -> bool {
 
 pub(crate) fn input_gain() -> f32 {
     f32::from_bits(INPUT_GAIN.load(Ordering::Acquire))
+}
+pub(crate) fn voices() -> f32 {
+    f32::from_bits(VOICES.load(Ordering::Acquire))
+}
+pub(crate) fn streams() -> f32 {
+    f32::from_bits(STREAMS.load(Ordering::Acquire))
 }
 pub(crate) fn output_gain() -> f32 {
     f32::from_bits(OUTPUT_GAIN.load(Ordering::Acquire))
@@ -184,9 +291,9 @@ pub(crate) fn wanted_devices() -> (Option<String>, Option<String>) {
 }
 
 /// Scale a frame in place (skipped at unity gain).
-pub(crate) fn scale(frame: &mut Frame, gain: f32) {
+pub(crate) fn scale(samples: &mut [f32], gain: f32) {
     if gain != 1.0 {
-        for sample in frame.iter_mut() {
+        for sample in samples {
             *sample *= gain;
         }
     }
@@ -201,6 +308,10 @@ pub(crate) struct Processing {
     echo: Option<Box<crate::echo::Canceller>>,
     agc: Option<crate::agc::Agc>,
     denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    /// Whether the last frame can open the send gate (None in Studio).
+    speech: Option<bool>,
+    /// Frames left in which a key strike's ringing can't count as a voice.
+    transient: u8,
 }
 impl Processing {
     /// 20 ms the speakers played: the echo canceller's reference (ignored while it is off).
@@ -238,11 +349,17 @@ impl Processing {
             // RNNoise works on 16-bit-scaled samples.
             let mut input = [0.0f32; HOP];
             let mut output = [0.0f32; HOP];
+            // Measure before denoising. RNNoise can turn a broadband burst into
+            // something narrow enough to resemble a vowel.
+            let residual = prediction_error(frame);
+            let (crest, low, periodic) = voice_features(frame);
+            let mut speech = 0.0f32;
             for hop in frame.chunks_exact_mut(HOP) {
                 for (scaled, sample) in input.iter_mut().zip(hop.iter()) {
                     *scaled = sample * 32_768.0;
                 }
-                denoiser.process_frame(&mut output, &input);
+                // (Its voice activity estimate comes with the denoising, at no extra cost.)
+                speech = speech.max(denoiser.process_frame(&mut output, &input));
                 for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
                     *sample = if denoised.is_finite() {
                         (denoised / 32_768.0).clamp(-1.0, 1.0)
@@ -251,12 +368,126 @@ impl Processing {
                     };
                 }
             }
+            // A voice is pitched, mostly below 2 kHz, and not a sudden broadband click. Only
+            // that opens the gate: RNNoise alone also calls key strikes and breaths speech.
+            // (Its output is a hop behind its input, so a click's ringing can still
+            // resemble a vowel in the next frame.)
+            let attack = residual > 0.25 && crest > 0.45;
+            let likely = speech.is_finite() && speech >= 0.3;
+            let voiced = likely && low > 0.3 && crest < 0.6 && periodic;
+            // The hiss of an "s" or "sh" can come 150 ms before its vowel, longer than the
+            // gate's lead-in. Unlike clicks and breaths it is steady, predictable and
+            // almost all above 4 kHz.
+            let sibilant = likely && low < 0.15 && crest < 0.45 && residual < 0.05;
+            self.speech = Some((voiced || sibilant) && !attack && self.transient <= 1);
+            self.transient = if attack { 2 } else { self.transient.saturating_sub(1) };
         } else {
             self.denoiser = None;
+            self.speech = None;
+            self.transient = 0;
         }
         scale(frame, input_gain());
+        let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));
+        if boost > 1.0 {
+            for sample in frame {
+                *sample = crate::limiter::soft(*sample * boost);
+            }
+        }
         raised
     }
+
+    /// Use the processing state for this frame, even if the setting changed meanwhile.
+    pub fn isolation_speech(&self) -> Option<bool> {
+        self.speech
+    }
+}
+
+/// Energy in the strongest 2.5 ms, low-frequency fraction and pitch evidence.
+/// Average groups of twelve samples for a 4 kHz pitch search. Compare both
+/// halves' energy together so a dying resonance scores below a steady vowel.
+pub(crate) fn voice_features(frame: &Frame) -> (f32, f32, bool) {
+    let mut signal = [0.0; 80];
+    let mut energy = 0.0;
+    let mut strongest = 0.0f32;
+    let mut low = 0.0;
+    for (block, samples) in frame.as_chunks::<120>().0.iter().enumerate() {
+        let mut power = 0.0;
+        for (i, group) in samples.as_chunks::<12>().0.iter().enumerate() {
+            let mut sum = 0.0;
+            for &value in group {
+                power += value * value;
+                sum += value;
+            }
+            signal[block * 10 + i] = sum;
+            low += sum * sum;
+        }
+        energy += power;
+        strongest = strongest.max(power);
+    }
+    if !energy.is_finite() || energy <= 1e-12 {
+        return (1.0, 0.0, false);
+    }
+    let periodic = (10..=54).any(|lag| {
+        let mut cross = 0.0;
+        let mut power = 0.0;
+        for (&a, &b) in signal.iter().zip(&signal[lag..]) {
+            cross += a * b;
+            power += a * a + b * b;
+        }
+        2.0 * cross > 0.6 * power
+    });
+    // A thump rings at a pitch, but not a voice's.
+    (strongest / energy, low / (12.0 * energy), periodic && !rumble(&signal))
+}
+
+/// Whether a frame (at 4 kHz) has more than three times as much energy below some 175 Hz as
+/// above. Typing shakes a microphone that stands on the desk, and each thump rings at 60 to
+/// 120 Hz: pitched and low like a vowel, and RNNoise calls it speech too. A voice, a deep
+/// one as well, has more of its energy in the overtones than that leaves.
+fn rumble(signal: &[f32; 80]) -> bool {
+    use std::f32::consts::TAU;
+    let offset = signal.iter().sum::<f32>() / 80.0;
+    // A Hann window, so that a loud 100 Hz doesn't spill over into the rest.
+    let windowed: [f32; 80] = std::array::from_fn(|i| (signal[i] - offset) * (0.5 - 0.5 * (TAU * (i as f32 + 0.5) / 80.0).cos()));
+    // The energy at 0, 50, 100 and 150 Hz. All but 0 Hz have a mirror image above 2 kHz that
+    // the energy of the whole frame includes (Parseval), so they count double.
+    let below: f32 = (0..4u8)
+        .map(|bin| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, value) in windowed.iter().enumerate() {
+                let (sin, cos) = (TAU * f32::from(bin) * i as f32 / 80.0).sin_cos();
+                re += value * cos;
+                im += value * sin;
+            }
+            (re * re + im * im) * if bin == 0 { 1.0 } else { 2.0 }
+        })
+        .sum();
+    let all = 80.0 * windowed.iter().map(|value| value * value).sum::<f32>();
+    below > 0.75 * all
+}
+
+/// Fraction of the energy left after predicting each sample from the previous
+/// two (second-order linear prediction). Broadband noise stays hard to predict
+/// even when a gentle low-pass filter gives adjacent samples some correlation.
+fn prediction_error(frame: &Frame) -> f32 {
+    let mut energy = 0.0;
+    let mut lag1 = 0.0;
+    let mut lag2 = 0.0;
+    let (mut last, mut older) = (0.0, 0.0);
+    for &sample in frame {
+        energy += sample * sample;
+        lag1 += sample * last;
+        lag2 += sample * older;
+        (last, older) = (sample, last);
+    }
+    if !energy.is_finite() || energy <= 1e-12 {
+        return 1.0;
+    }
+    // Levinson-Durbin recursion for the two lags.
+    let first = lag1 / energy;
+    let error = (1.0 - first * first).max(1e-6);
+    let second = lag2 / energy - first * first;
+    error - second * second / error
 }
 
 /// One microphone or speaker device.
@@ -344,33 +575,65 @@ impl MicTest {
     }
 }
 
+/// The preferences are process-wide: tests that change them take turns.
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The preferences are process-wide; these tests change them one at a time.
-    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn manual_boost_counts_for_the_gate_and_limits_peaks() {
+        let _serial = test_serial();
+        let mut processing = Processing::default();
+        let mut frame = [0.01; 960];
+        let before = crate::activity::level_db(&frame);
+        set_audio_settings(&AudioSettings {
+            microphone_boost: 12.0, automatic_gain_control: false, echo_cancellation: false,
+            voice_isolation: false, ..Default::default()
+        });
+        assert_eq!(processing.apply(&mut frame), 0.0);
+        assert!((crate::activity::level_db(&frame) - before - 12.0).abs() < 0.01);
+        frame.fill(-0.9);
+        processing.apply(&mut frame);
+        assert!(frame.iter().all(|s| *s > -1.0 && *s < -0.9));
+        set_audio_settings(&AudioSettings::default());
+    }
 
     #[test]
     fn preferences_round_trip_and_clamp() {
-        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = test_serial();
         let before = device_revision();
         set_audio_settings(&AudioSettings {
             input_device: Some("wasapi:mic".into()),
             output_device: None,
             input_volume: 3.0,
+            microphone_boost: 32.0,
             output_volume: f32::NAN,
+            voices: 0.75,
+            streams: -1.0,
             voice_isolation: true,
             echo_cancellation: true,
             automatic_gain_control: true,
             listen_to_mic: true,
             input_sensitivity_db: -200.0,
+            automatic_sensitivity: true,
+            stream_attenuation: 7.0,
         });
         let now = audio_settings();
+        assert!((now.microphone_boost - 24.0).abs() < 0.001);
+        assert_eq!((now.voices, now.streams), (0.75, 0.0));
         assert!(now.listen_to_mic && now.echo_cancellation);
         assert_eq!(now.input_sensitivity_db, -80.0);
         assert_eq!(now.input_device.as_deref(), Some("wasapi:mic"));
         assert_eq!((now.input_volume, now.output_volume), (1.0, 1.0));
-        assert!(now.voice_isolation && now.automatic_gain_control);
+        assert!(now.voice_isolation && now.automatic_gain_control && now.automatic_sensitivity);
+        assert!(automatic_sensitivity(), "with Voice Isolation on");
+        assert_eq!(now.stream_attenuation, 1.0);
         assert!(device_revision() > before);
         // Changing only volumes keeps the device revision (no device reopen).
         let revision = device_revision();
@@ -383,9 +646,166 @@ mod tests {
         set_audio_settings(&AudioSettings::default());
     }
 
+    /// A key strike every 300 ms, or low-pass noise swelling with each breath.
+    fn noise(clicks: bool, filtered: bool) -> impl FnMut(usize) -> f32 {
+        let mut seed = 1u32;
+        let (mut first, mut second, mut bass) = (0.0, 0.0, 0.0);
+        move |i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let white = seed as i32 as f32 / i32::MAX as f32;
+            first += 0.24 * (white - first);
+            second += 0.24 * (first - second);
+            bass += 0.02 * (second - bass);
+            if clicks && filtered {
+                let t = (i % 7900) as f32 / 48_000.0;
+                let phase = t * std::f32::consts::TAU;
+                let ring = (1300.0 * phase).sin() + (3100.0 * phase).sin() + (5600.0 * phase).sin();
+                0.1 * ring * (-t / 0.003).exp() + 0.2 * white * (-t / 0.001).exp()
+            } else if clicks {
+                white * 0.6 * (-((i % 14_400) as f32) / 150.0).exp()
+            } else {
+                let band = if filtered { second - bass } else { first };
+                band * 0.12 * (1.0 - (i as f32 * std::f32::consts::TAU / 72_000.0).cos())
+            }
+        }
+    }
+
+    #[test]
+    fn isolation_rejects_clicks_and_breaths_above_manual_sensitivity() {
+        let _serial = test_serial();
+        ISOLATION.store(true, Ordering::Release);
+        GAIN_CONTROL.store(true, Ordering::Release);
+        for (clicks, filtered) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut sample = noise(clicks, filtered);
+            let mut processing = Processing::default();
+            let mut gates = [crate::activity::InputGate::default(), crate::activity::InputGate::default()];
+            let mut energy = [0.0f32; 2];
+            for n in 0..150 {
+                let mut frame = std::array::from_fn(|i| sample(n * 960 + i));
+                let threshold = -55 + processing.apply(&mut frame).round() as i16;
+                for (i, gate) in gates.iter_mut().enumerate() {
+                    let mut out = frame;
+                    let speech = if i == 0 { None } else { processing.isolation_speech() };
+                    gate.apply(&mut out, Some(threshold), speech);
+                    for sent in gate.take_lead().iter().chain([&out]) {
+                        energy[i] += sent.iter().map(|s| s * s).sum::<f32>();
+                    }
+                }
+            }
+            assert!(energy[0] > 0.0 && energy[1] < energy[0] * 0.01,
+                "clicks={clicks}, filtered={filtered}, energy before and after: {energy:?}");
+        }
+        GAIN_CONTROL.store(false, Ordering::Release);
+        ISOLATION.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn isolation_keeps_noise_onset_before_a_voiced_harmonic() {
+        let _serial = test_serial();
+        ISOLATION.store(true, Ordering::Release);
+        let mut processing = Processing::default();
+        let mut gate = crate::activity::InputGate::default();
+        let mut seed = 3u32;
+        let mut onset = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as i32 as f32 / i32::MAX as f32 * 0.04
+        });
+        processing.apply(&mut onset);
+        let mut sent = gate.apply(&mut onset, Some(-55), processing.isolation_speech());
+        let mut voiced = 0;
+        for n in 0..10 {
+            let mut frame = std::array::from_fn(|i| {
+                let phase = (n * 960 + i) as f32 * std::f32::consts::TAU * 175.0 / 48_000.0;
+                0.1 * (phase.sin() + 0.5 * (2.0 * phase).sin() + 0.3 * (3.0 * phase).sin())
+            });
+            processing.apply(&mut frame);
+            if gate.apply(&mut frame, Some(-55), processing.isolation_speech()) {
+                voiced += 1;
+            }
+            if n == 0 {
+                sent |= gate.take_lead().iter().any(|lead| crate::activity::level_db(lead) > -90.0);
+            }
+        }
+        ISOLATION.store(false, Ordering::Release);
+        assert!(sent && voiced >= 9, "onset sent: {sent}, voiced frames: {voiced}");
+    }
+
+    /// Frames of three seconds the gate would open on (Voice Isolation's verdict).
+    fn speech_frames(mut sample: impl FnMut(usize) -> f32) -> usize {
+        let _serial = test_serial();
+        ISOLATION.store(true, Ordering::Release);
+        let mut processing = Processing::default();
+        let mut seed = 1u32;
+        let count = (0..150)
+            .filter(|n| {
+                let mut frame: Frame = std::array::from_fn(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // A quiet room, at about -65 dBFS.
+                    sample(n * 960 + i) + seed as i32 as f32 / i32::MAX as f32 * 0.001
+                });
+                processing.apply(&mut frame);
+                processing.isolation_speech() == Some(true)
+            })
+            .count();
+        ISOLATION.store(false, Ordering::Release);
+        count
+    }
+
+    /// Typing on a desk the microphone stands on: each stroke is a thump at some 90 Hz that
+    /// rings for a while, pitched and low like a voice, but with next to nothing above it.
+    #[test]
+    fn typing_that_shakes_the_desk_is_not_speech() {
+        let frames = speech_frames(|i| {
+            let t = (i % 8_160) as f32 / 48_000.0;
+            let phase = t * std::f32::consts::TAU;
+            0.08 * (92.0 * phase).sin() * (-t / 0.06).exp() + 0.004 * (184.0 * phase).sin() * (-t / 0.03).exp()
+        });
+        assert!(frames <= 3, "thumps taken for a voice in {frames} of 150 frames");
+    }
+
+    /// Vowels of 240 ms with pauses of 60 ms, by a deep voice (90 Hz, its strongest part).
+    fn deep_voice(i: usize) -> f32 {
+        let t = i as f32 / 48_000.0;
+        let phase = t * std::f32::consts::TAU * 90.0;
+        let vowel = if t % 0.3 < 0.24 { 1.0 } else { 0.0 };
+        let overtones = [1.0, 0.7, 0.6, 0.5, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1];
+        0.05 * vowel * overtones.iter().zip(1u8..).map(|(level, n)| level * (f32::from(n) * phase).sin()).sum::<f32>()
+    }
+
+    #[test]
+    fn a_deep_voice_is_speech() {
+        let frames = speech_frames(deep_voice);
+        assert!(frames >= 100, "a voice in only {frames} of 150 frames");
+    }
+
+    /// Some sound cards add a constant offset. It is no sound, so it doesn't make a voice a thump.
+    #[test]
+    fn a_voice_on_an_offset_is_speech() {
+        let frames = speech_frames(|i| deep_voice(i) + 0.1);
+        assert!(frames >= 100, "a voice in only {frames} of 150 frames");
+    }
+
+    #[test]
+    fn white_noise_is_not_speech() {
+        let _serial = test_serial();
+        let mut processing = Processing::default();
+        ISOLATION.store(true, Ordering::Release);
+        // Fresh white noise each frame: RNNoise denoises it and doesn't call it speech.
+        let mut seed = 1u32;
+        for _ in 0..50 {
+            let mut frame: Frame = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 16_777_216.0 * 0.1 - 0.05
+            });
+            processing.apply(&mut frame);
+        }
+        assert!(processing.isolation_speech() == Some(false), "steady noise isn't speech");
+        ISOLATION.store(false, Ordering::Release);
+    }
+
     #[test]
     fn processing_scales_and_denoises_finitely() {
-        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = test_serial();
         let mut processing = Processing::default();
         INPUT_GAIN.store(0.5f32.to_bits(), Ordering::Release);
         let mut frame = [0.4f32; 960];
@@ -401,12 +821,13 @@ mod tests {
         ISOLATION.store(false, Ordering::Release);
         processing.apply(&mut noisy);
         assert!(processing.denoiser.is_none(), "Studio frees the denoiser");
+        assert!(processing.isolation_speech().is_none() && !automatic_sensitivity(), "nothing detects speech without it");
         INPUT_GAIN.store(1.0f32.to_bits(), Ordering::Release);
     }
 
     #[test]
     fn echo_is_cancelled_first_and_freed_when_off() {
-        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = test_serial();
         let (far, echo) = crate::echo::test_call(3, 60);
         let frame = |samples: &[f32], k: usize| -> Frame { samples[k * 960..(k + 1) * 960].try_into().unwrap() };
         let mut processing = Processing::default();
@@ -458,7 +879,7 @@ mod tests {
     #[test]
     #[ignore]
     fn rnnoise_cost() {
-        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = test_serial();
         ISOLATION.store(true, Ordering::Release);
         let mut processing = Processing::default();
         // A tone over noise, fresh each frame (silence would take RNNoise's shortcut).
@@ -479,7 +900,7 @@ mod tests {
     #[test]
     #[ignore]
     fn echo_cancellation_cost() {
-        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = test_serial();
         ECHO_CANCELLATION.store(true, Ordering::Release);
         let mut processing = Processing::default();
         let (far, echo) = crate::echo::test_call(10, 80);
